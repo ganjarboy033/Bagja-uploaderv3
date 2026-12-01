@@ -47,8 +47,11 @@ fun DashboardScreen(
     val isLoadingRepos = dashState.isLoading
     val rateLimit by repository.rateLimit.collectAsState()
     val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
 
     var repoToDelete by remember { mutableStateOf<GitHubRepo?>(null) }
+    var repoSearchQuery by remember { mutableStateOf("") }
+    var repoPrivacyFilter by remember { mutableStateOf("ALL") }
 
     fun manualRefreshRepos() {
         appViewModel.refreshDashboard(
@@ -64,9 +67,9 @@ fun DashboardScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(palette.cream)
+            .background(if (tokens.isGlass) androidx.compose.ui.graphics.Color.Transparent else palette.cream)
             .verticalScroll(scrollState)
-            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .padding(horizontal = if (tokens.isCompact) 14.dp else 20.dp, vertical = if (tokens.isCompact) 12.dp else 16.dp)
             .testTag("dashboard_screen")
     ) {
         // Workspace greeting with Manual Refresh Control
@@ -344,22 +347,80 @@ fun DashboardScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        val publicCount = remember(repos) { repos.count { !it.isPrivate } }
+        val privateCount = remember(repos) { repos.count { it.isPrivate } }
+
+        ListSearchAndFilterBar(
+            searchQuery = repoSearchQuery,
+            onSearchQueryChange = { repoSearchQuery = it },
+            searchPlaceholder = "🔍 Cari nama atau deskripsi repositori...",
+            filterOptions = listOf(
+                "ALL" to "Semua (${repos.size})",
+                "PUBLIC" to "Publik ($publicCount)",
+                "PRIVATE" to "Privat ($privateCount)"
+            ),
+            selectedFilterKey = repoPrivacyFilter,
+            onSelectFilterKey = { repoPrivacyFilter = it },
+            searchTestTag = "dashboard_repo_search_input"
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        val filteredRepos = remember(repos, repoSearchQuery, repoPrivacyFilter) {
+            val q = repoSearchQuery.trim()
+            repos.filter { repo ->
+                val matchesPrivacy = when (repoPrivacyFilter) {
+                    "PUBLIC" -> !repo.isPrivate
+                    "PRIVATE" -> repo.isPrivate
+                    else -> true
+                }
+                val matchesQuery = q.isEmpty() ||
+                    repo.name.contains(q, ignoreCase = true) ||
+                    repo.fullName.contains(q, ignoreCase = true) ||
+                    (repo.description?.contains(q, ignoreCase = true) == true)
+                matchesPrivacy && matchesQuery
+            }
+        }
+
         if (isLoadingRepos) {
             Box(modifier = Modifier.fillMaxWidth().height(100.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
+        } else if (filteredRepos.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(tokens.cardCornerRadius),
+                border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
+                color = palette.cardBg,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = if (repos.isEmpty()) "Belum ada repositori." else "Tidak ada repositori yang cocok.",
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.dark,
+                        fontSize = 13.sp
+                    )
+                    ThinHighlightText(
+                        text = if (repos.isEmpty()) "Buat atau unggah proyek pertama Anda melalui Batch Uploader." else "Ubah kata kunci pencarian atau chip filter di atas.",
+                        color = palette.textMuted
+                    )
+                }
+            }
         } else {
-            repos.forEach { repo ->
+            filteredRepos.forEach { repo ->
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(tokens.cardCornerRadius),
                     border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
                     color = palette.cardBg,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 8.dp)
+                        .padding(bottom = tokens.itemSpacing)
                 ) {
                     Row(
-                        modifier = Modifier.padding(14.dp),
+                        modifier = Modifier.padding(tokens.cardPadding),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
@@ -370,12 +431,15 @@ fun DashboardScreen(
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = repo.name,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.sp,
-                                color = palette.dark
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = repo.name,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    color = palette.dark
+                                )
+                                ThinHighlightBadge(if (repo.isPrivate) "Private" else "Public")
+                            }
                             ThinHighlightText(
                                 text = repo.description ?: "Default branch: ${repo.defaultBranch}",
                                 maxLines = 1

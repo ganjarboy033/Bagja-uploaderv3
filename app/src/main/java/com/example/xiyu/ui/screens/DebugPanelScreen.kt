@@ -35,12 +35,14 @@ import com.example.xiyu.data.database.NetworkLogRecord
 import com.example.xiyu.data.model.GitHubRepo
 import com.example.xiyu.data.model.ThemeMode
 import com.example.xiyu.data.model.ThemeSettingsEntity
+import com.example.xiyu.data.model.UiDensity
 import com.example.xiyu.data.model.UserProfile
 import com.example.xiyu.data.repository.GitHubRepository
 import com.example.xiyu.ui.components.*
 import com.example.xiyu.ui.navigation.Screen
 import com.example.xiyu.ui.theme.*
 import com.example.xiyu.util.HttpErrorAdvisor
+import com.example.xiyu.util.NetworkLogDescriber
 import com.example.xiyu.util.OAuthHelper
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -72,6 +74,7 @@ fun DebugPanelScreen(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
@@ -112,8 +115,12 @@ fun DebugPanelScreen(
     var availableRepos by remember { mutableStateOf<List<GitHubRepo>>(emptyList()) }
     var webhookRepoInput by remember { mutableStateOf("") }
     var webhookUrlInput by remember { mutableStateOf("") }
-    var isRepoDropdownExpanded by remember { mutableStateOf(false) }
     var deployingWebhookRepo by remember { mutableStateOf<String?>(null) }
+
+    // Network log search & filter states
+    var netSearchQuery by remember { mutableStateOf("") }
+    var netStatusFilter by remember { mutableStateOf("ALL") }
+    var netMethodFilter by remember { mutableStateOf("ALL") }
 
     var isTestingPing by remember { mutableStateOf(false) }
     var showResetDbConfirmDialog by remember { mutableStateOf(false) }
@@ -139,9 +146,9 @@ fun DebugPanelScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(palette.cream)
+            .background(if (tokens.isGlass) Color.Transparent else palette.cream)
             .verticalScroll(scrollState)
-            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .padding(horizontal = if (tokens.isCompact) 14.dp else 20.dp, vertical = if (tokens.isCompact) 12.dp else 16.dp)
             .testTag("debug_panel_screen")
     ) {
         // Back navigation
@@ -528,17 +535,22 @@ fun DebugPanelScreen(
                             }
                         }
 
-                        Text("Mode Tema", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                        Text("Mode Tema & Glass UI", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                        val modeOptions = listOf(
+                            ThemeMode.DEFAULT_BRAND to "Bawaan",
+                            ThemeMode.LIGHT to "Light",
+                            ThemeMode.DARK to "Dark",
+                            ThemeMode.AMOLED_BLACK to "AMOLED",
+                            ThemeMode.GLASS_LIGHT to "Glass Light",
+                            ThemeMode.GLASS_DARK to "Glass Dark",
+                            ThemeMode.GLASS_AURORA to "Glass Aurora",
+                            ThemeMode.SYSTEM to "Sistem"
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            listOf(
-                                ThemeMode.DEFAULT_BRAND to "Bawaan",
-                                ThemeMode.LIGHT to "Terang",
-                                ThemeMode.DARK to "Gelap",
-                                ThemeMode.SYSTEM to "Sistem"
-                            ).forEach { (mode, label) ->
+                            modeOptions.forEach { (mode, label) ->
                                 FilterChip(
                                     selected = curTheme.themeMode == mode,
                                     onClick = {
@@ -546,8 +558,52 @@ fun DebugPanelScreen(
                                             it.copy(themeSettings = it.themeSettings.copy(themeMode = mode))
                                         }
                                     },
-                                    label = { Text(label, fontSize = 11.sp) },
-                                    shape = RoundedCornerShape(14.dp)
+                                    label = { Text(label, fontSize = 11.sp, maxLines = 1, softWrap = false) },
+                                    shape = RoundedCornerShape(tokens.smallCornerRadius)
+                                )
+                            }
+                        }
+
+                        Text("Radius Sudut Kartu", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(8, 14, 20, 26).forEach { radius ->
+                                val selected = curTheme.cornerRadiusDp == radius
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        updateConfigImmediate {
+                                            it.copy(themeSettings = it.themeSettings.copy(cornerRadiusDp = radius))
+                                        }
+                                    },
+                                    label = { Text("${radius}dp", fontSize = 11.sp, maxLines = 1, softWrap = false) },
+                                    shape = RoundedCornerShape(radius.dp.coerceAtMost(14.dp)),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        Text("Kepadatan Tampilan", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                UiDensity.COMPACT to "Compact",
+                                UiDensity.NYAMAN to "Nyaman"
+                            ).forEach { (density, label) ->
+                                FilterChip(
+                                    selected = curTheme.uiDensity == density,
+                                    onClick = {
+                                        updateConfigImmediate {
+                                            it.copy(themeSettings = it.themeSettings.copy(uiDensity = density))
+                                        }
+                                    },
+                                    label = { Text(label, fontSize = 11.sp, maxLines = 1, softWrap = false) },
+                                    shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
                         }
@@ -571,8 +627,8 @@ fun DebugPanelScreen(
                                             it.copy(themeSettings = it.themeSettings.copy(fontScale = scale))
                                         }
                                     },
-                                    label = { Text(label, fontSize = 11.sp) },
-                                    shape = RoundedCornerShape(14.dp),
+                                    label = { Text(label, fontSize = 11.sp, maxLines = 1, softWrap = false) },
+                                    shape = RoundedCornerShape(tokens.smallCornerRadius),
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -661,47 +717,35 @@ fun DebugPanelScreen(
                             )
 
                             if (availableRepos.isNotEmpty()) {
-                                ExposedDropdownMenuBox(
-                                    expanded = isRepoDropdownExpanded,
-                                    onExpandedChange = { isRepoDropdownExpanded = !isRepoDropdownExpanded }
-                                ) {
-                                    OutlinedTextField(
-                                        value = webhookRepoInput,
-                                        onValueChange = { webhookRepoInput = it },
-                                        label = { Text("Repositori (owner/repo)") },
-                                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = isRepoDropdownExpanded) },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.menuAnchor().fillMaxWidth()
-                                    )
-                                    ExposedDropdownMenu(
-                                        expanded = isRepoDropdownExpanded,
-                                        onDismissRequest = { isRepoDropdownExpanded = false }
-                                    ) {
-                                        availableRepos.forEach { repo ->
-                                            DropdownMenuItem(
-                                                text = { Text(repo.fullName, fontSize = 12.sp) },
-                                                onClick = {
-                                                    webhookRepoInput = repo.fullName
-                                                    val existing = repoWebhooks.find { it.repoFullName == repo.fullName }
-                                                    if (existing != null) webhookUrlInput = existing.vercelHookUrl
-                                                    isRepoDropdownExpanded = false
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            } else {
-                                OutlinedTextField(
-                                    value = webhookRepoInput,
-                                    onValueChange = { webhookRepoInput = it },
-                                    label = { Text("Repositori (owner/repo)") },
-                                    placeholder = { Text("username/my-web-app") },
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth()
+                                val selectedWebhookRepo = availableRepos.find { it.fullName == webhookRepoInput }
+                                SearchableDropdownField(
+                                    title = "Pilih Repositori Vercel Hook",
+                                    items = availableRepos,
+                                    selectedItem = selectedWebhookRepo,
+                                    selectedDisplayText = webhookRepoInput.ifBlank { "Pilih Repositori..." },
+                                    itemLabel = { it.fullName },
+                                    itemSubtitle = { it.description ?: "Branch: ${it.defaultBranch}" },
+                                    itemBadge = { if (it.isPrivate) "Private" else "Public" },
+                                    leadingIcon = Icons.Default.FolderSpecial,
+                                    searchPlaceholder = "🔍 Cari repositori...",
+                                    onSelect = { repo ->
+                                        webhookRepoInput = repo.fullName
+                                        val existing = repoWebhooks.find { it.repoFullName == repo.fullName }
+                                        if (existing != null) webhookUrlInput = existing.vercelHookUrl
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTagName = "vercel_repo_searchable_dropdown"
                                 )
                             }
+                            OutlinedTextField(
+                                value = webhookRepoInput,
+                                onValueChange = { webhookRepoInput = it },
+                                label = { Text("Repositori (owner/repo)") },
+                                placeholder = { Text("username/my-web-app") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                modifier = Modifier.fillMaxWidth()
+                            )
 
                             OutlinedTextField(
                                 value = webhookUrlInput,
@@ -942,36 +986,110 @@ fun DebugPanelScreen(
 
                         Spacer(modifier = Modifier.height(10.dp))
 
-                        if (networkLogs.isEmpty()) {
+                        // Search & Filter controls for Network Logs
+                        val methodOptions = remember(networkLogs) {
+                            listOf("ALL") + networkLogs.map { it.method }.distinct().sorted()
+                        }
+                        SearchableDropdownField(
+                            title = "Filter Method HTTP",
+                            items = methodOptions,
+                            selectedItem = netMethodFilter,
+                            selectedDisplayText = if (netMethodFilter == "ALL") "Semua Method HTTP (${networkLogs.size})" else "Method: $netMethodFilter",
+                            itemLabel = { method -> if (method == "ALL") "Semua Method HTTP" else method },
+                            leadingIcon = Icons.Default.FilterList,
+                            searchPlaceholder = "🔍 Cari method HTTP...",
+                            onSelect = { netMethodFilter = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            testTagName = "network_log_method_dropdown"
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        ListSearchAndFilterBar(
+                            searchQuery = netSearchQuery,
+                            onSearchQueryChange = { netSearchQuery = it },
+                            searchPlaceholder = "🔍 Cari endpoint, aksi, status, atau pesan error...",
+                            filterOptions = listOf(
+                                "ALL" to "Semua",
+                                "SUCCESS" to "2xx Sukses",
+                                "ERROR" to "Error 4xx/5xx",
+                                "TIMEOUT" to "Timeout / 0"
+                            ),
+                            selectedFilterKey = netStatusFilter,
+                            onSelectFilterKey = { netStatusFilter = it },
+                            searchTestTag = "network_log_search_input"
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        val filteredNetworkLogs = remember(networkLogs, netSearchQuery, netStatusFilter, netMethodFilter) {
+                            val q = netSearchQuery.trim()
+                            networkLogs.filter { log ->
+                                val matchesStatus = when (netStatusFilter) {
+                                    "SUCCESS" -> log.statusCode in 200..299
+                                    "ERROR" -> log.statusCode >= 400
+                                    "TIMEOUT" -> log.statusCode == 0
+                                    else -> true
+                                }
+                                val matchesMethod = netMethodFilter == "ALL" || log.method.equals(netMethodFilter, ignoreCase = true)
+                                val actionDesc = log.actionSummary.ifBlank { NetworkLogDescriber.describeAction(log.method, log.url) }
+                                val statusMeaning = NetworkLogDescriber.httpStatusMeaning(log.statusCode)
+                                val matchesQuery = q.isEmpty() ||
+                                    log.url.contains(q, ignoreCase = true) ||
+                                    log.method.contains(q, ignoreCase = true) ||
+                                    log.summary.contains(q, ignoreCase = true) ||
+                                    actionDesc.contains(q, ignoreCase = true) ||
+                                    log.rawApiMessage.contains(q, ignoreCase = true) ||
+                                    statusMeaning.contains(q, ignoreCase = true) ||
+                                    log.statusCode.toString().contains(q)
+                                matchesStatus && matchesMethod && matchesQuery
+                            }
+                        }
+
+                        if (filteredNetworkLogs.isEmpty()) {
                             Box(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 30.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("Belum ada log panggilan jaringan.", fontSize = 12.sp, color = palette.textMuted)
+                                Text(
+                                    text = if (networkLogs.isEmpty()) "Belum ada log panggilan jaringan." else "Tidak ada log jaringan yang cocok dengan filter.",
+                                    fontSize = 12.sp,
+                                    color = palette.textMuted
+                                )
                             }
                         } else {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(max = 420.dp)
+                                    .heightIn(max = 460.dp)
                                     .verticalScroll(rememberScrollState()),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)
                             ) {
                                 val sdf = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
-                                networkLogs.forEach { log ->
+                                filteredNetworkLogs.forEach { log ->
                                     val isSuccess = log.statusCode in 200..299
+                                    val actionDesc = log.actionSummary.ifBlank {
+                                        NetworkLogDescriber.describeAction(log.method, log.url)
+                                    }
+                                    val statusMeaning = NetworkLogDescriber.httpStatusMeaning(log.statusCode)
+
                                     Surface(
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = RoundedCornerShape(tokens.smallCornerRadius),
                                         color = if (isSuccess) palette.cream.copy(alpha = 0.6f) else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+                                        border = androidx.compose.foundation.BorderStroke(
+                                            0.75.dp,
+                                            if (isSuccess) palette.border else MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
+                                        ),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
+                                            verticalAlignment = Alignment.Top
                                         ) {
                                             Surface(
                                                 shape = RoundedCornerShape(6.dp),
-                                                color = if (isSuccess) palette.dark else MaterialTheme.colorScheme.error
+                                                color = if (isSuccess) palette.dark else MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.padding(top = 2.dp)
                                             ) {
                                                 Text(
                                                     text = log.method,
@@ -982,39 +1100,64 @@ fun DebugPanelScreen(
                                                 )
                                             }
                                             Spacer(modifier = Modifier.width(8.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                 Text(
                                                     text = log.url,
                                                     fontFamily = FontFamily.Monospace,
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = palette.dark,
-                                                    maxLines = 1,
+                                                    maxLines = 2,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
-                                                ThinHighlightText(
-                                                    text = "${log.summary} · ${log.durationMs}ms · ${sdf.format(Date(log.timestamp))}",
-                                                    color = palette.textMuted
+                                                Text(
+                                                    text = actionDesc,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = palette.rose
                                                 )
+                                                ThinHighlightText(
+                                                    text = "$statusMeaning · ${log.durationMs}ms · ${sdf.format(Date(log.timestamp))}",
+                                                    fontSize = 10.sp,
+                                                    color = if (isSuccess) palette.textMuted else MaterialTheme.colorScheme.error
+                                                )
+                                                if (!isSuccess && log.rawApiMessage.isNotBlank()) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                                                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "GitHub JSON: \"${log.rawApiMessage}\"",
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 10.sp,
+                                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                                        )
+                                                    }
+                                                }
                                             }
-                                            Text(
-                                                text = "${log.statusCode}",
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 12.sp,
-                                                color = if (isSuccess) palette.success else MaterialTheme.colorScheme.error
-                                            )
-                                            if (configState.enableLogErrorAdvisor) {
-                                                IconButton(
-                                                    onClick = { selectedLogForAdvice = log },
-                                                    modifier = Modifier.size(28.dp)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Info,
-                                                        contentDescription = "Penjelasan Status HTTP",
-                                                        tint = if (isSuccess) palette.rose else MaterialTheme.colorScheme.error,
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Column(horizontalAlignment = Alignment.End) {
+                                                Text(
+                                                    text = "${log.statusCode}",
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 12.sp,
+                                                    color = if (isSuccess) palette.success else MaterialTheme.colorScheme.error
+                                                )
+                                                if (configState.enableLogErrorAdvisor) {
+                                                    IconButton(
+                                                        onClick = { selectedLogForAdvice = log },
+                                                        modifier = Modifier.size(28.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Info,
+                                                            contentDescription = "Penjelasan Status HTTP",
+                                                            tint = if (isSuccess) palette.rose else MaterialTheme.colorScheme.error,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -1193,15 +1336,36 @@ fun DebugPanelScreen(
                 Text(advice.title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.dark)
             },
             text = {
+                val actionDesc = logItem.actionSummary.ifBlank {
+                    NetworkLogDescriber.describeAction(logItem.method, logItem.url)
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("${logItem.method} ${logItem.url}", fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = palette.rose)
-                    Text("Arti:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.dark)
+                    Text("Aksi Endpoint:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.dark)
+                    Text(actionDesc, fontSize = 12.sp, color = palette.textDark)
+                    if (logItem.rawApiMessage.isNotBlank()) {
+                        Text("Pesan Asli JSON GitHub:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                        Surface(
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = logItem.rawApiMessage,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
+                    }
+                    Text("Arti Status HTTP:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.dark)
                     Text(advice.meaning, fontSize = 12.sp, color = palette.textDark)
                     Text("Kemungkinan Penyebab:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.dark)
                     Text(advice.cause, fontSize = 12.sp, color = palette.textDark)
                     Text("Solusi yang Disarankan:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.dark)
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(tokens.smallCornerRadius),
                         color = palette.palePink,
                         modifier = Modifier.fillMaxWidth()
                     ) {

@@ -1,5 +1,6 @@
 package com.example.xiyu.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,20 +9,26 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
 import com.example.xiyu.data.model.RateLimitInfo
+import com.example.xiyu.data.model.ThemeMode
+import com.example.xiyu.data.model.ThemeSettingsEntity
+import com.example.xiyu.data.model.UiDensity
 import com.example.xiyu.data.model.UserProfile
 import com.example.xiyu.ui.navigation.Screen
 import com.example.xiyu.ui.theme.*
@@ -32,23 +39,27 @@ fun Topbar(
     rateLimit: RateLimitInfo?,
     currentScreen: String,
     downloadsCount: Int = 0,
+    themeSettings: ThemeSettingsEntity = ThemeSettingsEntity(),
+    onUpdateThemeSettings: (ThemeSettingsEntity) -> Unit = {},
     onNavigate: (Screen) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
+    var showThemePopup by remember { mutableStateOf(false) }
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .statusBarsPadding()
             .testTag("app_topbar"),
-        color = palette.cream.copy(alpha = 0.98f),
-        tonalElevation = 2.dp
+        color = palette.cream.copy(alpha = if (tokens.isGlass) 0.72f else 0.98f),
+        tonalElevation = if (tokens.isGlass) 0.dp else 2.dp
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp)
+                .padding(horizontal = 14.dp, vertical = if (tokens.isCompact) 6.dp else 8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -65,7 +76,7 @@ fun Topbar(
                     Box(
                         modifier = Modifier
                             .size(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(tokens.smallCornerRadius))
                             .background(palette.dark),
                         contentAlignment = Alignment.Center
                     ) {
@@ -92,13 +103,13 @@ fun Topbar(
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     if (rateLimit != null) {
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(tokens.smallCornerRadius))
                                 .background(palette.cardBg)
-                                .border(0.5.dp, palette.border, RoundedCornerShape(8.dp))
+                                .border(0.5.dp, palette.border, RoundedCornerShape(tokens.smallCornerRadius))
                                 .padding(horizontal = 6.dp, vertical = 3.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -116,6 +127,20 @@ fun Topbar(
                                 )
                             }
                         }
+                    }
+
+                    IconButton(
+                        onClick = { showThemePopup = true },
+                        modifier = Modifier
+                            .size(32.dp)
+                            .testTag("topbar_theme_shortcut_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Palette,
+                            contentDescription = "Pintasan Tema & Glass UI",
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
 
                     IconButton(
@@ -186,9 +211,9 @@ fun Topbar(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(if (tokens.isCompact) 4.dp else 6.dp))
 
-            // Scrollable navigation pills including new Downloads pill
+            // Scrollable navigation pills including Downloads & CI/CD Monitor
             val scrollState = rememberScrollState()
             Row(
                 modifier = Modifier
@@ -255,6 +280,234 @@ fun Topbar(
             }
         }
     }
+
+    if (showThemePopup) {
+        ThemeQuickSwitcherDialog(
+            themeSettings = themeSettings,
+            onUpdate = onUpdateThemeSettings,
+            onOpenFullSettings = {
+                showThemePopup = false
+                onNavigate(Screen.DebugPanel)
+            },
+            onDismiss = { showThemePopup = false }
+        )
+    }
+}
+
+@Composable
+private fun ThemeQuickSwitcherDialog(
+    themeSettings: ThemeSettingsEntity,
+    onUpdate: (ThemeSettingsEntity) -> Unit,
+    onOpenFullSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(tokens.cardCornerRadius),
+            color = if (tokens.isGlass) palette.cardBg.copy(alpha = 0.94f) else palette.cardBg,
+            border = BorderStroke(1.dp, palette.border),
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Palette, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Pintasan Tema & Glass UI",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.dark
+                        )
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "Tutup", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                // Theme modes including Light, Dark, AMOLED, and 3 Glass UI presets
+                Text("Mode Tema & Glass UI", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                val themeModes = listOf(
+                    ThemeMode.DEFAULT_BRAND to "Bawaan",
+                    ThemeMode.LIGHT to "Light",
+                    ThemeMode.DARK to "Dark",
+                    ThemeMode.AMOLED_BLACK to "AMOLED",
+                    ThemeMode.GLASS_LIGHT to "Glass Light",
+                    ThemeMode.GLASS_DARK to "Glass Dark",
+                    ThemeMode.GLASS_AURORA to "Glass Aurora",
+                    ThemeMode.SYSTEM to "Sistem"
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    themeModes.chunked(2).forEach { rowModes ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            rowModes.forEach { (mode, label) ->
+                                val selected = themeSettings.themeMode == mode
+                                Surface(
+                                    onClick = { onUpdate(themeSettings.copy(themeMode = mode)) },
+                                    shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                    color = if (selected) palette.dark else palette.palePink.copy(alpha = 0.7f),
+                                    border = BorderStroke(1.dp, if (selected) palette.accent else palette.border),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("quick_theme_${mode.name.lowercase()}")
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) palette.cream else palette.dark,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Accent swatches
+                Text("Warna Aksen Cepat", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                val accentSwatches = listOf(
+                    "" to "Default",
+                    "#C8A86B" to "Gold",
+                    "#3B82F6" to "Blue",
+                    "#10B981" to "Emerald",
+                    "#EC4899" to "Pink",
+                    "#8B5CF6" to "Violet"
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    accentSwatches.forEach { (hex, label) ->
+                        val selected = themeSettings.customAccentHex.equals(hex, ignoreCase = true)
+                        val swatchColor = parseHexColorOrNull(hex) ?: palette.accent
+                        Surface(
+                            onClick = { onUpdate(themeSettings.copy(customAccentHex = hex)) },
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            color = if (selected) palette.dark else palette.palePink,
+                            border = BorderStroke(1.dp, if (selected) palette.accent else palette.border)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                            ) {
+                                if (hex.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(swatchColor)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                }
+                                Text(
+                                    text = label,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (selected) palette.cream else palette.dark
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Corner radius
+                Text("Radius Sudut Kartu", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(8, 14, 20, 26).forEach { radius ->
+                        val selected = themeSettings.cornerRadiusDp == radius
+                        Surface(
+                            onClick = { onUpdate(themeSettings.copy(cornerRadiusDp = radius)) },
+                            shape = RoundedCornerShape(radius.dp.coerceAtMost(14.dp)),
+                            color = if (selected) palette.dark else palette.palePink,
+                            border = BorderStroke(1.dp, if (selected) palette.accent else palette.border),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 6.dp)) {
+                                Text(
+                                    text = "${radius}dp",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (selected) palette.cream else palette.dark
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // UI Density
+                Text("Kepadatan Tampilan", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(UiDensity.COMPACT to "Compact", UiDensity.NYAMAN to "Nyaman").forEach { (density, label) ->
+                        val selected = themeSettings.uiDensity == density
+                        Surface(
+                            onClick = { onUpdate(themeSettings.copy(uiDensity = density)) },
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            color = if (selected) palette.dark else palette.palePink,
+                            border = BorderStroke(1.dp, if (selected) palette.accent else palette.border),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 7.dp)) {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (selected) palette.cream else palette.dark
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = palette.border)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = { onUpdate(ThemeSettingsEntity()) }
+                    ) {
+                        Text("Reset Default", fontSize = 11.sp, color = palette.error)
+                    }
+                    Button(
+                        onClick = onOpenFullSettings,
+                        shape = RoundedCornerShape(tokens.smallCornerRadius),
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.dark)
+                    ) {
+                        Text("Kustomisasi Lengkap", fontSize = 11.sp, color = palette.cream)
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -267,17 +520,18 @@ private fun NavTab(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalKruzenPalette.current
-    val bgColor = if (isSelected) palette.dark else palette.cardBg.copy(alpha = 0.8f)
+    val tokens = LocalKruzenUiTokens.current
+    val bgColor = if (isSelected) palette.dark else palette.cardBg.copy(alpha = if (tokens.isGlass) 0.7f else 0.85f)
     val contentColor = if (isSelected) palette.cream else palette.dark
     val borderStroke = if (isSelected) null else 1.dp
 
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(tokens.smallCornerRadius),
         color = bgColor,
-        border = if (borderStroke != null) androidx.compose.foundation.BorderStroke(borderStroke, palette.border) else null,
+        border = if (borderStroke != null) BorderStroke(borderStroke, palette.border) else null,
         modifier = modifier
-            .height(34.dp)
+            .height(if (tokens.isCompact) 31.dp else 34.dp)
             .testTag(testTag)
     ) {
         Row(

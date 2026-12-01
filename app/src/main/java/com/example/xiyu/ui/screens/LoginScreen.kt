@@ -44,6 +44,7 @@ fun LoginScreen(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
     val context = LocalContext.current
     val scrollState = rememberScrollState()
     val scope = rememberCoroutineScope()
@@ -66,9 +67,9 @@ fun LoginScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(palette.cream)
+            .background(if (tokens.isGlass) androidx.compose.ui.graphics.Color.Transparent else palette.cream)
             .verticalScroll(scrollState)
-            .padding(20.dp),
+            .padding(if (tokens.isCompact) 14.dp else 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         // Back to home button

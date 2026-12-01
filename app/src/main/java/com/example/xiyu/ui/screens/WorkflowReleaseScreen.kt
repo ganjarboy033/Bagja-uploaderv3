@@ -48,6 +48,7 @@ fun WorkflowReleaseScreen(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val toastController = LocalToastController.current
@@ -77,7 +78,7 @@ fun WorkflowReleaseScreen(
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        containerColor = palette.cream,
+        containerColor = if (tokens.isGlass) Color.Transparent else palette.cream,
         floatingActionButton = {
             if (selectedRepo != null) {
                 when (selectedTab) {
@@ -149,52 +150,23 @@ fun WorkflowReleaseScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Repo Selector
-            var repoDropdownExpanded by remember { mutableStateOf(false) }
-            Box(modifier = Modifier.fillMaxWidth()) {
-                Surface(
-                    onClick = { repoDropdownExpanded = true },
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, BrandBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Folder, contentDescription = null, tint = BrandRose)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = selectedRepo?.fullName ?: "Pilih Repositori...",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
-                            )
-                        }
-                        Icon(Icons.Default.ArrowDropDown, contentDescription = null)
-                    }
-                }
-
-                DropdownMenu(
-                    expanded = repoDropdownExpanded,
-                    onDismissRequest = { repoDropdownExpanded = false }
-                ) {
-                    repos.forEach { repo ->
-                        DropdownMenuItem(
-                            text = { Text(repo.fullName) },
-                            onClick = {
-                                repoDropdownExpanded = false
-                                appViewModel.selectWorkflowRepo(repo)
-                            }
-                        )
-                    }
-                }
-            }
+            // Searchable Repo Selector
+            SearchableDropdownField(
+                title = "Pilih Repositori Workflows & Releases",
+                items = repos,
+                selectedItem = selectedRepo,
+                selectedDisplayText = selectedRepo?.fullName ?: "Pilih Repositori...",
+                itemLabel = { it.fullName },
+                itemSubtitle = { it.description ?: "Default branch: ${it.defaultBranch}" },
+                itemBadge = { if (it.isPrivate) "Private" else "Public" },
+                leadingIcon = Icons.Default.Folder,
+                searchPlaceholder = "🔍 Cari repositori...",
+                onSelect = { repo ->
+                    appViewModel.selectWorkflowRepo(repo)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                testTagName = "workflows_repo_searchable_dropdown"
+            )
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -595,7 +567,6 @@ fun WorkflowReleaseScreen(
                     ?: branches.firstOrNull()
             )
         }
-        var sourceExpanded by remember { mutableStateOf(false) }
 
         AlertDialog(
             onDismissRequest = { showCreateBranchDialog = false },
@@ -611,31 +582,19 @@ fun WorkflowReleaseScreen(
                     )
 
                     if (branches.isNotEmpty()) {
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(
-                                onClick = { sourceExpanded = true },
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = "Dari branch: ${sourceBranch?.name ?: selectedRepo.defaultBranch}",
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Icon(Icons.Default.ArrowDropDown, null)
-                            }
-                            DropdownMenu(expanded = sourceExpanded, onDismissRequest = { sourceExpanded = false }) {
-                                branches.forEach { b ->
-                                    DropdownMenuItem(
-                                        text = { Text("${b.name} (${b.commit.sha.take(7)})") },
-                                        onClick = {
-                                            sourceBranch = b
-                                            sourceExpanded = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
+                        SearchableDropdownField(
+                            title = "Pilih Source Branch",
+                            items = branches,
+                            selectedItem = sourceBranch,
+                            selectedDisplayText = "Dari branch: ${sourceBranch?.name ?: selectedRepo.defaultBranch}",
+                            itemLabel = { it.name },
+                            itemSubtitle = { "SHA: ${it.commit.sha.take(7)}" },
+                            itemBadge = { if (it.name == selectedRepo.defaultBranch) "default" else null },
+                            leadingIcon = Icons.Default.AltRoute,
+                            searchPlaceholder = "🔍 Cari branch sumber...",
+                            onSelect = { b -> sourceBranch = b },
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
 
                     ThinHighlightText("Branch akan dibuat via GitHub POST /git/refs dari commit SHA terpilih.")
@@ -879,43 +838,85 @@ private fun WorkflowRunDetailDialog(
 
 @Composable
 private fun ColumnScope.ReleasesList(releases: List<GitHubRelease>) {
+    val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
+    var releaseSearch by remember { mutableStateOf("") }
+    var releaseFilter by remember { mutableStateOf("ALL") }
+
+    val filteredReleases = remember(releases, releaseSearch, releaseFilter) {
+        val q = releaseSearch.trim()
+        releases.filter { rel ->
+            val matchesFilter = when (releaseFilter) {
+                "STABLE" -> !rel.prerelease
+                "PRE" -> rel.prerelease
+                else -> true
+            }
+            val matchesQuery = q.isEmpty() ||
+                rel.tagName.contains(q, ignoreCase = true) ||
+                (rel.name?.contains(q, ignoreCase = true) == true) ||
+                (rel.body?.contains(q, ignoreCase = true) == true)
+            matchesFilter && matchesQuery
+        }
+    }
+
     if (releases.isEmpty()) {
         Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(Icons.Default.Sell, contentDescription = null, tint = BrandRose, modifier = Modifier.size(40.dp))
+                Icon(Icons.Default.Sell, contentDescription = null, tint = palette.rose, modifier = Modifier.size(40.dp))
                 Spacer(modifier = Modifier.height(8.dp))
-                Text("Belum ada GitHub Release yang dibuat.")
-                ThinHighlightText("Gunakan tombol New Release untuk merilis versi & unggah APK/ZIP asset.")
+                Text("Belum ada GitHub Release yang dibuat.", color = palette.dark)
+                ThinHighlightText("Gunakan tombol New Release untuk merilis versi & unggah APK/ZIP asset.", color = palette.textMuted)
             }
         }
     } else {
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(releases, key = { it.id }) { rel ->
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = androidx.compose.foundation.BorderStroke(0.5.dp, BrandBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(text = rel.name ?: rel.tagName, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                            ThinHighlightBadge(rel.tagName)
-                        }
-                        if (rel.prerelease) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            ThinHighlightBadge("Pre-release", badgeColor = MaterialTheme.colorScheme.error)
-                        }
-                        if (!rel.body.isNullOrBlank()) {
+        ListSearchAndFilterBar(
+            searchQuery = releaseSearch,
+            onSearchQueryChange = { releaseSearch = it },
+            searchPlaceholder = "🔍 Cari tag, judul release, atau changelog...",
+            filterOptions = listOf(
+                "ALL" to "Semua (${releases.size})",
+                "STABLE" to "Rilis Stabil",
+                "PRE" to "Pre-release"
+            ),
+            selectedFilterKey = releaseFilter,
+            onSelectFilterKey = { releaseFilter = it },
+            searchTestTag = "workflows_releases_search_input"
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        if (filteredReleases.isEmpty()) {
+            Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                ThinHighlightText("Tidak ada release yang cocok dengan filter.", color = palette.textMuted)
+            }
+        } else {
+            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)) {
+                items(filteredReleases, key = { it.id }) { rel ->
+                    Surface(
+                        shape = RoundedCornerShape(tokens.cardCornerRadius),
+                        color = palette.cardBg,
+                        border = androidx.compose.foundation.BorderStroke(0.75.dp, palette.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(tokens.cardPadding)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(text = rel.name ?: rel.tagName, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.dark)
+                                ThinHighlightBadge(rel.tagName)
+                            }
+                            if (rel.prerelease) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                ThinHighlightBadge("Pre-release", badgeColor = MaterialTheme.colorScheme.error)
+                            }
+                            if (!rel.body.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(text = rel.body, fontSize = 12.sp, color = palette.textMuted)
+                            }
                             Spacer(modifier = Modifier.height(6.dp))
-                            Text(text = rel.body, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            ThinHighlightText("Dibuat: ${rel.createdAt ?: "Baru saja"}", color = palette.textMuted)
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        ThinHighlightText("Dibuat: ${rel.createdAt ?: "Baru saja"}")
                     }
                 }
             }
@@ -929,53 +930,120 @@ private fun ColumnScope.ActionsList(
     onOpenDetail: (WorkflowRun) -> Unit,
     onRerun: (Long) -> Unit
 ) {
+    val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
+    var selectedWorkflowName by remember { mutableStateOf("ALL") }
+    var actionSearch by remember { mutableStateOf("") }
+    var actionStatusFilter by remember { mutableStateOf("ALL") }
+
+    val workflowNames = remember(runs) {
+        listOf("ALL") + runs.mapNotNull { it.name?.takeIf { n -> n.isNotBlank() } }.distinct().sorted()
+    }
+
+    val filteredRuns = remember(runs, selectedWorkflowName, actionSearch, actionStatusFilter) {
+        val q = actionSearch.trim()
+        runs.filter { run ->
+            val matchesWorkflow = selectedWorkflowName == "ALL" || run.name == selectedWorkflowName
+            val isSuccess = run.conclusion == "success"
+            val isFailure = run.conclusion == "failure"
+            val isActive = run.status == "queued" || run.status == "in_progress"
+            val matchesStatus = when (actionStatusFilter) {
+                "SUCCESS" -> isSuccess
+                "FAILURE" -> isFailure
+                "ACTIVE" -> isActive
+                else -> true
+            }
+            val matchesQuery = q.isEmpty() ||
+                (run.name?.contains(q, ignoreCase = true) == true) ||
+                (run.headBranch?.contains(q, ignoreCase = true) == true) ||
+                run.id.toString().contains(q)
+            matchesWorkflow && matchesStatus && matchesQuery
+        }
+    }
+
     if (runs.isEmpty()) {
         Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(Icons.Default.PlayCircle, contentDescription = null, tint = BrandRose, modifier = Modifier.size(40.dp))
+                Icon(Icons.Default.PlayCircle, contentDescription = null, tint = palette.rose, modifier = Modifier.size(40.dp))
                 Spacer(modifier = Modifier.height(8.dp))
-                Text("Tidak ada riwayat GitHub Actions.")
-                ThinHighlightText("Tambahkan file workflow di .github/workflows untuk mengaktifkan.")
+                Text("Tidak ada riwayat GitHub Actions.", color = palette.dark)
+                ThinHighlightText("Tambahkan file workflow di .github/workflows untuk mengaktifkan.", color = palette.textMuted)
             }
         }
     } else {
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(runs, key = { it.id }) { run ->
-                val isSuccess = run.conclusion == "success"
-                val isFailure = run.conclusion == "failure"
+        SearchableDropdownField(
+            title = "Filter Workflow Actions",
+            items = workflowNames,
+            selectedItem = selectedWorkflowName,
+            selectedDisplayText = if (selectedWorkflowName == "ALL") "Semua Workflow (${runs.size})" else "Workflow: $selectedWorkflowName",
+            itemLabel = { if (it == "ALL") "Semua Workflow (${runs.size})" else it },
+            leadingIcon = Icons.Default.AccountTree,
+            searchPlaceholder = "🔍 Cari workflow...",
+            onSelect = { selectedWorkflowName = it },
+            modifier = Modifier.fillMaxWidth(),
+            testTagName = "workflows_actions_filter_dropdown"
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        ListSearchAndFilterBar(
+            searchQuery = actionSearch,
+            onSearchQueryChange = { actionSearch = it },
+            searchPlaceholder = "🔍 Cari workflow, branch, atau #run ID...",
+            filterOptions = listOf(
+                "ALL" to "Semua (${runs.size})",
+                "SUCCESS" to "Sukses",
+                "FAILURE" to "Gagal",
+                "ACTIVE" to "Berjalan"
+            ),
+            selectedFilterKey = actionStatusFilter,
+            onSelectFilterKey = { actionStatusFilter = it },
+            searchTestTag = "workflows_actions_search_input"
+        )
+        Spacer(modifier = Modifier.height(8.dp))
 
-                Surface(
-                    onClick = { onOpenDetail(run) },
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = androidx.compose.foundation.BorderStroke(0.5.dp, BrandBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+        if (filteredRuns.isEmpty()) {
+            Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                ThinHighlightText("Tidak ada workflow run yang cocok dengan filter.", color = palette.textMuted)
+            }
+        } else {
+            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)) {
+                items(filteredRuns, key = { it.id }) { run ->
+                    val isSuccess = run.conclusion == "success"
+                    val isFailure = run.conclusion == "failure"
+
+                    Surface(
+                        onClick = { onOpenDetail(run) },
+                        shape = RoundedCornerShape(tokens.cardCornerRadius),
+                        color = palette.cardBg,
+                        border = androidx.compose.foundation.BorderStroke(0.75.dp, palette.border),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(
-                            imageVector = if (isSuccess) Icons.Default.CheckCircle
-                            else if (isFailure) Icons.Default.Cancel
-                            else Icons.Default.HourglassEmpty,
-                            contentDescription = null,
-                            tint = if (isSuccess) Color(0xFF22C55E)
-                            else if (isFailure) Color(0xFFEF4444)
-                            else Color(0xFFF59E0B),
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(text = run.name ?: "CI Build Workflow", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                            ThinHighlightText("Branch: ${run.headBranch ?: "main"} · Status: ${run.status} (${run.conclusion ?: "running"}) · Tap untuk Log & APK")
-                        }
-                        Button(
-                            onClick = { onRerun(run.id) },
-                            shape = RoundedCornerShape(8.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(tokens.cardPadding),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Re-run", fontSize = 10.sp)
+                            Icon(
+                                imageVector = if (isSuccess) Icons.Default.CheckCircle
+                                else if (isFailure) Icons.Default.Cancel
+                                else Icons.Default.HourglassEmpty,
+                                contentDescription = null,
+                                tint = if (isSuccess) Color(0xFF22C55E)
+                                else if (isFailure) Color(0xFFEF4444)
+                                else Color(0xFFF59E0B),
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(text = run.name ?: "CI Build Workflow", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = palette.dark)
+                                ThinHighlightText("Branch: ${run.headBranch ?: "main"} · Status: ${run.status} (${run.conclusion ?: "running"}) · Tap untuk Log & APK", color = palette.textMuted)
+                            }
+                            Button(
+                                onClick = { onRerun(run.id) },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
+                                shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text("Re-run", fontSize = 10.sp)
+                            }
                         }
                     }
                 }
@@ -995,6 +1063,25 @@ private fun ColumnScope.BranchesList(
     onCreateFromBranch: (String) -> Unit,
     onRequestDelete: (String) -> Unit
 ) {
+    val tokens = LocalKruzenUiTokens.current
+    var branchSearch by remember { mutableStateOf("") }
+    var branchFilter by remember { mutableStateOf("ALL") }
+
+    val filteredBranches = remember(branches, branchSearch, branchFilter, defaultBranch, activeBranch) {
+        val q = branchSearch.trim()
+        branches.filter { b ->
+            val matchesFilter = when (branchFilter) {
+                "DEFAULT" -> b.name == defaultBranch
+                "ACTIVE" -> b.name == activeBranch
+                else -> true
+            }
+            val matchesQuery = q.isEmpty() ||
+                b.name.contains(q, ignoreCase = true) ||
+                b.commit.sha.contains(q, ignoreCase = true)
+            matchesFilter && matchesQuery
+        }
+    }
+
     if (branches.isEmpty()) {
         Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1005,8 +1092,28 @@ private fun ColumnScope.BranchesList(
             }
         }
     } else {
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(branches, key = { it.name }) { b ->
+        ListSearchAndFilterBar(
+            searchQuery = branchSearch,
+            onSearchQueryChange = { branchSearch = it },
+            searchPlaceholder = "🔍 Cari nama branch atau SHA...",
+            filterOptions = listOf(
+                "ALL" to "Semua (${branches.size})",
+                "DEFAULT" to "Default",
+                "ACTIVE" to "Active"
+            ),
+            selectedFilterKey = branchFilter,
+            onSelectFilterKey = { branchFilter = it },
+            searchTestTag = "workflows_branches_search_input"
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        if (filteredBranches.isEmpty()) {
+            Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                ThinHighlightText("Tidak ada branch yang cocok dengan filter.", color = palette.textMuted)
+            }
+        } else {
+            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)) {
+                items(filteredBranches, key = { it.name }) { b ->
                 val isDefault = b.name == defaultBranch
                 val isActive = b.name == activeBranch
                 var menuExpanded by remember { mutableStateOf(false) }
@@ -1103,6 +1210,7 @@ private fun ColumnScope.BranchesList(
                     }
                 }
             }
+        }
         }
     }
 }

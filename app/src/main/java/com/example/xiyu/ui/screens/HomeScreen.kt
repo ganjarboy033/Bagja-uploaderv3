@@ -40,11 +40,12 @@ fun HomeScreen(
 ) {
     val scrollState = rememberScrollState()
     val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
 
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(palette.cream)
+            .background(if (tokens.isGlass) androidx.compose.ui.graphics.Color.Transparent else palette.cream)
             .verticalScroll(scrollState)
             .padding(bottom = 32.dp)
             .testTag("home_screen")

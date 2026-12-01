@@ -9,7 +9,9 @@ import com.example.xiyu.data.model.DownloadRecord
 import com.example.xiyu.data.model.RepoWebhookEntity
 import com.example.xiyu.data.model.ThemeMode
 import com.example.xiyu.data.model.ThemeSettingsEntity
+import com.example.xiyu.data.model.UiDensity
 import com.example.xiyu.data.model.UploadQueueItem
+import com.example.xiyu.util.NetworkLogDescriber
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -68,6 +70,8 @@ data class NetworkLogRecord(
     val statusCode: Int,
     val durationMs: Long,
     val summary: String,
+    val actionSummary: String = "",
+    val rawApiMessage: String = "",
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -75,7 +79,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
 
     companion object {
         const val DATABASE_NAME = "kruzenlab_backend.db"
-        const val DATABASE_VERSION = 4
+        const val DATABASE_VERSION = 5
 
         private const val TABLE_CONFIG = "app_config"
         private const val COL_ID = "id"
@@ -87,7 +91,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         private const val COL_AUTO_README = "auto_readme"
         private const val COL_AUTO_LICENSE = "auto_license"
         private const val COL_AUTO_GITIGNORE = "auto_gitignore"
-        // New v4 feature toggle & theme columns
+        // v4 feature toggle & theme columns
         private const val COL_FAST_EDITOR = "use_fast_high_speed_editor"
         private const val COL_ZIP_DEEP_EDITOR = "enable_zip_deep_editor"
         private const val COL_SYS_NOTIF = "enable_system_notifications"
@@ -100,6 +104,8 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         private const val COL_GLOBAL_SEARCH = "enable_global_repo_search"
         private const val COL_THEME_MODE = "theme_mode"
         private const val COL_FONT_SCALE = "font_scale"
+        private const val COL_CORNER_RADIUS_DP = "corner_radius_dp"
+        private const val COL_UI_DENSITY = "ui_density"
         private const val COL_HEX_PRIMARY = "custom_primary_hex"
         private const val COL_HEX_SECONDARY = "custom_secondary_hex"
         private const val COL_HEX_ACCENT = "custom_accent_hex"
@@ -129,6 +135,8 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         private const val COL_STATUS_CODE = "status_code"
         private const val COL_DURATION_MS = "duration_ms"
         private const val COL_SUMMARY = "summary"
+        private const val COL_ACTION_SUMMARY = "action_summary"
+        private const val COL_RAW_API_MESSAGE = "raw_api_message"
 
         private const val TABLE_DOWNLOADS = "downloads"
         private const val COL_DL_REPO = "repo_full_name"
@@ -227,6 +235,8 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                 $COL_GLOBAL_SEARCH INTEGER DEFAULT 1,
                 $COL_THEME_MODE TEXT DEFAULT 'DEFAULT_BRAND',
                 $COL_FONT_SCALE REAL DEFAULT 1.0,
+                $COL_CORNER_RADIUS_DP INTEGER DEFAULT 16,
+                $COL_UI_DENSITY TEXT DEFAULT 'NYAMAN',
                 $COL_HEX_PRIMARY TEXT DEFAULT '',
                 $COL_HEX_SECONDARY TEXT DEFAULT '',
                 $COL_HEX_ACCENT TEXT DEFAULT '',
@@ -273,6 +283,8 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                 $COL_STATUS_CODE INTEGER,
                 $COL_DURATION_MS INTEGER,
                 $COL_SUMMARY TEXT,
+                $COL_ACTION_SUMMARY TEXT DEFAULT '',
+                $COL_RAW_API_MESSAGE TEXT DEFAULT '',
                 $COL_TIMESTAMP INTEGER
             )
             """.trimIndent()
@@ -303,6 +315,8 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             put(COL_GLOBAL_SEARCH, 1)
             put(COL_THEME_MODE, ThemeMode.DEFAULT_BRAND.name)
             put(COL_FONT_SCALE, 1.0f)
+            put(COL_CORNER_RADIUS_DP, 16)
+            put(COL_UI_DENSITY, UiDensity.NYAMAN.name)
             put(COL_HEX_PRIMARY, "")
             put(COL_HEX_SECONDARY, "")
             put(COL_HEX_ACCENT, "")
@@ -360,16 +374,16 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         )
     }
 
-    private fun ensureConfigColumn(db: SQLiteDatabase, columnName: String, definition: String) {
+    private fun ensureTableColumn(db: SQLiteDatabase, tableName: String, columnName: String, definition: String) {
         val existingCols = mutableSetOf<String>()
-        db.rawQuery("PRAGMA table_info($TABLE_CONFIG)", null).use { cursor ->
+        db.rawQuery("PRAGMA table_info($tableName)", null).use { cursor ->
             val nameIdx = cursor.getColumnIndex("name")
             while (cursor.moveToNext()) {
                 if (nameIdx >= 0) existingCols.add(cursor.getString(nameIdx))
             }
         }
         if (!existingCols.contains(columnName)) {
-            db.execSQL("ALTER TABLE $TABLE_CONFIG ADD COLUMN $columnName $definition")
+            db.execSQL("ALTER TABLE $tableName ADD COLUMN $columnName $definition")
         }
     }
 
@@ -385,23 +399,29 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         }
         if (oldVersion < 4) {
             // Non-destructive upgrade preserving 100% of existing accounts, credentials, commits, downloads & queue
-            ensureConfigColumn(db, COL_FAST_EDITOR, "INTEGER DEFAULT 1")
-            ensureConfigColumn(db, COL_ZIP_DEEP_EDITOR, "INTEGER DEFAULT 1")
-            ensureConfigColumn(db, COL_SYS_NOTIF, "INTEGER DEFAULT 1")
-            ensureConfigColumn(db, COL_LOG_ADVISOR, "INTEGER DEFAULT 1")
-            ensureConfigColumn(db, COL_BRANCH_COMPARE, "INTEGER DEFAULT 1")
-            ensureConfigColumn(db, COL_AUTO_INSTALL_APK, "INTEGER DEFAULT 1")
-            ensureConfigColumn(db, COL_SMART_GITIGNORE, "INTEGER DEFAULT 1")
-            ensureConfigColumn(db, COL_RATE_PACER, "INTEGER DEFAULT 1")
-            ensureConfigColumn(db, COL_VERCEL_HOOK, "INTEGER DEFAULT 1")
-            ensureConfigColumn(db, COL_GLOBAL_SEARCH, "INTEGER DEFAULT 1")
-            ensureConfigColumn(db, COL_THEME_MODE, "TEXT DEFAULT 'DEFAULT_BRAND'")
-            ensureConfigColumn(db, COL_FONT_SCALE, "REAL DEFAULT 1.0")
-            ensureConfigColumn(db, COL_HEX_PRIMARY, "TEXT DEFAULT ''")
-            ensureConfigColumn(db, COL_HEX_SECONDARY, "TEXT DEFAULT ''")
-            ensureConfigColumn(db, COL_HEX_ACCENT, "TEXT DEFAULT ''")
-            ensureConfigColumn(db, COL_HEX_TEXT, "TEXT DEFAULT ''")
+            ensureTableColumn(db, TABLE_CONFIG, COL_FAST_EDITOR, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_ZIP_DEEP_EDITOR, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_SYS_NOTIF, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_LOG_ADVISOR, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_BRANCH_COMPARE, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_AUTO_INSTALL_APK, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_SMART_GITIGNORE, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_RATE_PACER, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_VERCEL_HOOK, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_GLOBAL_SEARCH, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_THEME_MODE, "TEXT DEFAULT 'DEFAULT_BRAND'")
+            ensureTableColumn(db, TABLE_CONFIG, COL_FONT_SCALE, "REAL DEFAULT 1.0")
+            ensureTableColumn(db, TABLE_CONFIG, COL_HEX_PRIMARY, "TEXT DEFAULT ''")
+            ensureTableColumn(db, TABLE_CONFIG, COL_HEX_SECONDARY, "TEXT DEFAULT ''")
+            ensureTableColumn(db, TABLE_CONFIG, COL_HEX_ACCENT, "TEXT DEFAULT ''")
+            ensureTableColumn(db, TABLE_CONFIG, COL_HEX_TEXT, "TEXT DEFAULT ''")
             createWebhooksTable(db)
+        }
+        if (oldVersion < 5) {
+            ensureTableColumn(db, TABLE_CONFIG, COL_CORNER_RADIUS_DP, "INTEGER DEFAULT 16")
+            ensureTableColumn(db, TABLE_CONFIG, COL_UI_DENSITY, "TEXT DEFAULT 'NYAMAN'")
+            ensureTableColumn(db, TABLE_LOGS, COL_ACTION_SUMMARY, "TEXT DEFAULT ''")
+            ensureTableColumn(db, TABLE_LOGS, COL_RAW_API_MESSAGE, "TEXT DEFAULT ''")
         }
     }
 
@@ -429,6 +449,8 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                 val rawCsec = cursor.getStringOrDefault(COL_CLIENT_SECRET, "")
                 val themeModeRaw = cursor.getStringOrDefault(COL_THEME_MODE, ThemeMode.DEFAULT_BRAND.name)
                 val themeMode = runCatching { ThemeMode.valueOf(themeModeRaw) }.getOrDefault(ThemeMode.DEFAULT_BRAND)
+                val densityRaw = cursor.getStringOrDefault(COL_UI_DENSITY, UiDensity.NYAMAN.name)
+                val uiDensity = runCatching { UiDensity.valueOf(densityRaw) }.getOrDefault(UiDensity.NYAMAN)
 
                 val entity = AppConfigEntity(
                     clientId = rawCid.ifBlank { "Ov23lizAXWwIXYOXCLKg" },
@@ -455,6 +477,8 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                     themeSettings = ThemeSettingsEntity(
                         themeMode = themeMode,
                         fontScale = cursor.getFloatOrDefault(COL_FONT_SCALE, 1.0f).coerceIn(0.8f, 1.4f),
+                        cornerRadiusDp = cursor.getIntOrDefault(COL_CORNER_RADIUS_DP, 16).coerceIn(6, 28),
+                        uiDensity = uiDensity,
                         customPrimaryHex = cursor.getStringOrDefault(COL_HEX_PRIMARY, ""),
                         customSecondaryHex = cursor.getStringOrDefault(COL_HEX_SECONDARY, ""),
                         customAccentHex = cursor.getStringOrDefault(COL_HEX_ACCENT, ""),
@@ -497,6 +521,8 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             put(COL_GLOBAL_SEARCH, if (normalized.enableGlobalRepoSearch) 1 else 0)
             put(COL_THEME_MODE, normalized.themeSettings.themeMode.name)
             put(COL_FONT_SCALE, normalized.themeSettings.fontScale)
+            put(COL_CORNER_RADIUS_DP, normalized.themeSettings.cornerRadiusDp)
+            put(COL_UI_DENSITY, normalized.themeSettings.uiDensity.name)
             put(COL_HEX_PRIMARY, normalized.themeSettings.customPrimaryHex.trim())
             put(COL_HEX_SECONDARY, normalized.themeSettings.customSecondaryHex.trim())
             put(COL_HEX_ACCENT, normalized.themeSettings.customAccentHex.trim())
@@ -825,15 +851,26 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         } catch (_: Exception) {}
     }
 
-    fun addInMemoryLog(method: String, url: String, statusCode: Int, durationMs: Long, summary: String) {
+    fun addInMemoryLog(
+        method: String,
+        url: String,
+        statusCode: Int,
+        durationMs: Long,
+        summary: String,
+        actionSummary: String = NetworkLogDescriber.describeAction(method, url),
+        rawApiMessage: String = ""
+    ) {
         try {
+            val resolvedAction = actionSummary.ifBlank { NetworkLogDescriber.describeAction(method, url) }
             val record = NetworkLogRecord(
                 id = System.currentTimeMillis(),
                 method = method,
                 url = url,
                 statusCode = statusCode,
                 durationMs = durationMs,
-                summary = summary
+                summary = summary,
+                actionSummary = resolvedAction,
+                rawApiMessage = rawApiMessage
             )
             val current = _recentLogs.value.toMutableList()
             current.add(0, record)
@@ -849,6 +886,8 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                 put(COL_STATUS_CODE, statusCode)
                 put(COL_DURATION_MS, durationMs)
                 put(COL_SUMMARY, summary)
+                put(COL_ACTION_SUMMARY, resolvedAction)
+                put(COL_RAW_API_MESSAGE, rawApiMessage)
                 put(COL_TIMESTAMP, record.timestamp)
             }
             db.insert(TABLE_LOGS, null, values)
@@ -865,14 +904,19 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             val cursor = db.rawQuery("SELECT * FROM $TABLE_LOGS ORDER BY $COL_TIMESTAMP DESC LIMIT 100", null)
             val list = mutableListOf<NetworkLogRecord>()
             while (cursor.moveToNext()) {
+                val methodVal = cursor.getStringOrDefault(COL_METHOD, "GET")
+                val urlVal = cursor.getStringOrDefault(COL_URL, "")
+                val storedAction = cursor.getStringOrDefault(COL_ACTION_SUMMARY, "")
                 list.add(
                     NetworkLogRecord(
                         id = cursor.getLong(cursor.getColumnIndexOrThrow(COL_ID)),
-                        method = cursor.getString(cursor.getColumnIndexOrThrow(COL_METHOD)),
-                        url = cursor.getString(cursor.getColumnIndexOrThrow(COL_URL)),
+                        method = methodVal,
+                        url = urlVal,
                         statusCode = cursor.getInt(cursor.getColumnIndexOrThrow(COL_STATUS_CODE)),
                         durationMs = cursor.getLong(cursor.getColumnIndexOrThrow(COL_DURATION_MS)),
-                        summary = cursor.getString(cursor.getColumnIndexOrThrow(COL_SUMMARY)),
+                        summary = cursor.getStringOrDefault(COL_SUMMARY, ""),
+                        actionSummary = storedAction.ifBlank { NetworkLogDescriber.describeAction(methodVal, urlVal) },
+                        rawApiMessage = cursor.getStringOrDefault(COL_RAW_API_MESSAGE, ""),
                         timestamp = cursor.getLong(cursor.getColumnIndexOrThrow(COL_TIMESTAMP))
                     )
                 )

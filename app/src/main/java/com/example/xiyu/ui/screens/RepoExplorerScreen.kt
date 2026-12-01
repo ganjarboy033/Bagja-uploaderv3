@@ -51,6 +51,7 @@ fun RepoExplorerScreen(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val toastController = LocalToastController.current
@@ -66,6 +67,10 @@ fun RepoExplorerScreen(
     val currentPath = explorerState.currentPath
     val contents = explorerState.currentContents
     val isLoading = explorerState.isLoading
+
+    // Search & filter state for file list
+    var fileSearchQuery by remember { mutableStateOf("") }
+    var fileTypeFilter by remember { mutableStateOf("ALL") }
 
     // Dialog States
     var showCreateFileDialog by remember { mutableStateOf(false) }
@@ -122,7 +127,7 @@ fun RepoExplorerScreen(
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        containerColor = palette.cream,
+        containerColor = if (tokens.isGlass) Color.Transparent else palette.cream,
         floatingActionButton = {
             if (selectedRepo != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -277,124 +282,55 @@ fun RepoExplorerScreen(
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            // Repo Selector Dropdown
-            var repoDropdownExpanded by remember { mutableStateOf(false) }
-            Box(modifier = Modifier.fillMaxWidth()) {
-                Surface(
-                    onClick = { repoDropdownExpanded = true },
-                    shape = RoundedCornerShape(12.dp),
-                    color = palette.cardBg,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Folder, contentDescription = null, tint = palette.rose)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = selectedRepo?.fullName ?: "Pilih Repositori...",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.dark,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = palette.dark)
-                    }
-                }
-
-                DropdownMenu(
-                    expanded = repoDropdownExpanded,
-                    onDismissRequest = { repoDropdownExpanded = false }
-                ) {
-                    repos.forEach { repo ->
-                        DropdownMenuItem(
-                            text = { Text(repo.fullName) },
-                            onClick = {
-                                repoDropdownExpanded = false
-                                appViewModel.selectExplorerRepo(repo)
-                            }
-                        )
-                    }
-                }
-            }
+            // Searchable Repo Selector Dropdown
+            SearchableDropdownField(
+                title = "Pilih Repositori",
+                items = repos,
+                selectedItem = selectedRepo,
+                selectedDisplayText = selectedRepo?.fullName ?: "Pilih Repositori...",
+                itemLabel = { it.fullName },
+                itemSubtitle = { it.description ?: "Default branch: ${it.defaultBranch}" },
+                itemBadge = { if (it.isPrivate) "Private" else "Public" },
+                leadingIcon = Icons.Default.Folder,
+                searchPlaceholder = "🔍 Cari repositori...",
+                onSelect = { repo ->
+                    fileSearchQuery = ""
+                    appViewModel.selectExplorerRepo(repo)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                testTagName = "explorer_repo_searchable_dropdown"
+            )
 
             // Branch Switcher + Compare Branch + Vercel Deploy Row
             if (selectedRepo != null) {
                 Spacer(modifier = Modifier.height(6.dp))
-                var branchDropdownExpanded by remember { mutableStateOf(false) }
+                val branchNames = remember(branches, selectedBranch) {
+                    if (branches.isNotEmpty()) branches.map { it.name } else listOf(selectedBranch)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        Surface(
-                            onClick = { branchDropdownExpanded = true },
-                            shape = RoundedCornerShape(10.dp),
-                            color = palette.palePink.copy(alpha = 0.7f),
-                            border = androidx.compose.foundation.BorderStroke(0.5.dp, palette.border),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("explorer_branch_switcher")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                    Icon(Icons.Default.AltRoute, contentDescription = null, tint = palette.rose, modifier = Modifier.size(15.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Branch: $selectedBranch",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.dark,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = palette.dark, modifier = Modifier.size(18.dp))
+                    SearchableDropdownField(
+                        title = "Pilih Branch (${selectedRepo.name})",
+                        items = branchNames,
+                        selectedItem = selectedBranch,
+                        selectedDisplayText = "Branch: $selectedBranch",
+                        itemLabel = { it },
+                        itemBadge = { if (it == selectedRepo.defaultBranch) "default" else null },
+                        leadingIcon = Icons.Default.AltRoute,
+                        containerColor = palette.palePink.copy(alpha = 0.7f),
+                        searchPlaceholder = "🔍 Cari branch...",
+                        onSelect = { bName ->
+                            appViewModel.selectExplorerBranch(bName) { err ->
+                                if (err != null) toastController.showError(err)
+                                else toastController.showSuccess("Beralih ke branch $bName")
                             }
-                        }
-
-                        DropdownMenu(
-                            expanded = branchDropdownExpanded,
-                            onDismissRequest = { branchDropdownExpanded = false }
-                        ) {
-                            val branchNames = if (branches.isNotEmpty()) branches.map { it.name } else listOf(selectedBranch)
-                            branchNames.forEach { bName ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(bName, fontWeight = if (bName == selectedBranch) FontWeight.Bold else FontWeight.Normal)
-                                            if (bName == selectedRepo.defaultBranch) {
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                ThinHighlightBadge("default")
-                                            }
-                                        }
-                                    },
-                                    onClick = {
-                                        branchDropdownExpanded = false
-                                        appViewModel.selectExplorerBranch(bName) { err ->
-                                            if (err != null) toastController.showError(err)
-                                            else toastController.showSuccess("Beralih ke branch $bName")
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
+                        },
+                        modifier = Modifier.weight(1f),
+                        testTagName = "explorer_branch_switcher"
+                    )
 
                     if (configState.enableBranchCompare) {
                         OutlinedButton(
@@ -555,7 +491,42 @@ fun RepoExplorerScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Search & Category Chips for Files/Folders
+            ListSearchAndFilterBar(
+                searchQuery = fileSearchQuery,
+                onSearchQueryChange = { fileSearchQuery = it },
+                searchPlaceholder = "🔍 Cari file atau folder di direktori ini...",
+                filterOptions = listOf(
+                    "ALL" to "Semua (${contents.size})",
+                    "DIR" to "Folder",
+                    "FILE" to "Berkas",
+                    "CODE" to "Kode & Config"
+                ),
+                selectedFilterKey = fileTypeFilter,
+                onSelectFilterKey = { fileTypeFilter = it },
+                searchTestTag = "explorer_file_search_input"
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            val filteredContents = remember(contents, fileSearchQuery, fileTypeFilter) {
+                val q = fileSearchQuery.trim()
+                val codeExts = setOf("kt", "java", "ts", "tsx", "js", "jsx", "py", "json", "yml", "yaml", "xml", "gradle", "kts", "md", "html", "css", "sh")
+                contents.filter { item ->
+                    val isDir = item.type == "dir"
+                    val ext = item.name.substringAfterLast('.', "").lowercase()
+                    val matchesType = when (fileTypeFilter) {
+                        "DIR" -> isDir
+                        "FILE" -> !isDir
+                        "CODE" -> !isDir && (codeExts.contains(ext) || item.name.startsWith("."))
+                        else -> true
+                    }
+                    val matchesQuery = q.isEmpty() || item.name.contains(q, ignoreCase = true) || item.path.contains(q, ignoreCase = true)
+                    matchesType && matchesQuery
+                }
+            }
 
             // File & Folder List
             if (isLoading && contents.isEmpty()) {
@@ -567,7 +538,7 @@ fun RepoExplorerScreen(
                 ) {
                     CircularProgressIndicator(color = palette.dark)
                 }
-            } else if (contents.isEmpty()) {
+            } else if (filteredContents.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -582,16 +553,23 @@ fun RepoExplorerScreen(
                             modifier = Modifier.size(48.dp)
                         )
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("Folder ini kosong.", fontWeight = FontWeight.Medium, color = palette.dark)
-                        ThinHighlightText("Gunakan tombol New File / Folder di bawah.", color = palette.textMuted)
+                        Text(
+                            text = if (contents.isEmpty()) "Folder ini kosong." else "Tidak ada item yang cocok dengan pencarian.",
+                            fontWeight = FontWeight.Medium,
+                            color = palette.dark
+                        )
+                        ThinHighlightText(
+                            text = if (contents.isEmpty()) "Gunakan tombol New File / Folder di bawah." else "Coba ubah kata kunci atau filter kategori.",
+                            color = palette.textMuted
+                        )
                     }
                 }
             } else {
                 LazyColumn(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)
                 ) {
-                    items(contents, key = { it.path }) { item ->
+                    items(filteredContents, key = { it.path }) { item ->
                         val isDir = item.type == "dir"
                         val isSelected = selectedItemPaths.contains(item.path)
 
@@ -608,9 +586,9 @@ fun RepoExplorerScreen(
                                     selectedRepo?.let { openItemInUniversalEditor(it, item) }
                                 }
                             },
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
                             color = if (isSelected) palette.palePink else palette.cardBg,
-                            border = androidx.compose.foundation.BorderStroke(0.5.dp, palette.border),
+                            border = androidx.compose.foundation.BorderStroke(0.75.dp, palette.border),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -798,8 +776,6 @@ fun RepoExplorerScreen(
         var headBranch by remember {
             mutableStateOf(branchNames.firstOrNull { it != baseBranch } ?: selectedBranch)
         }
-        var baseMenuExpanded by remember { mutableStateOf(false) }
-        var headMenuExpanded by remember { mutableStateOf(false) }
         var compareResult by remember { mutableStateOf<BranchCompareResponse?>(null) }
         var isComparing by remember { mutableStateOf(false) }
         var isMerging by remember { mutableStateOf(false) }
@@ -814,34 +790,26 @@ fun RepoExplorerScreen(
                 ) {
                     ThinHighlightText("Pilih Base (target) dan Head (sumber perubahan) untuk melihat diff file.", color = palette.textMuted)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        Box(modifier = Modifier.weight(1f)) {
-                            OutlinedButton(
-                                onClick = { baseMenuExpanded = true },
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Base: $baseBranch", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            DropdownMenu(expanded = baseMenuExpanded, onDismissRequest = { baseMenuExpanded = false }) {
-                                branchNames.forEach { b ->
-                                    DropdownMenuItem(text = { Text(b) }, onClick = { baseBranch = b; baseMenuExpanded = false })
-                                }
-                            }
-                        }
-                        Box(modifier = Modifier.weight(1f)) {
-                            OutlinedButton(
-                                onClick = { headMenuExpanded = true },
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Head: $headBranch", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            DropdownMenu(expanded = headMenuExpanded, onDismissRequest = { headMenuExpanded = false }) {
-                                branchNames.forEach { b ->
-                                    DropdownMenuItem(text = { Text(b) }, onClick = { headBranch = b; headMenuExpanded = false })
-                                }
-                            }
-                        }
+                        SearchableDropdownField(
+                            title = "Pilih Base Branch",
+                            items = branchNames,
+                            selectedItem = baseBranch,
+                            selectedDisplayText = "Base: $baseBranch",
+                            itemLabel = { it },
+                            searchPlaceholder = "🔍 Cari base branch...",
+                            onSelect = { baseBranch = it },
+                            modifier = Modifier.weight(1f)
+                        )
+                        SearchableDropdownField(
+                            title = "Pilih Head Branch",
+                            items = branchNames,
+                            selectedItem = headBranch,
+                            selectedDisplayText = "Head: $headBranch",
+                            itemLabel = { it },
+                            searchPlaceholder = "🔍 Cari head branch...",
+                            onSelect = { headBranch = it },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
 
                     Button(

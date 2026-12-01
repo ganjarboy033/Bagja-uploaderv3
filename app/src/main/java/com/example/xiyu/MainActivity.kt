@@ -19,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.example.xiyu.ui.components.LocalToastController
@@ -27,6 +28,9 @@ import com.example.xiyu.ui.components.ToastHost
 import com.example.xiyu.ui.components.Topbar
 import com.example.xiyu.ui.navigation.Screen
 import com.example.xiyu.ui.screens.*
+import com.example.xiyu.ui.theme.KruzenGlassBackdrop
+import com.example.xiyu.ui.theme.LocalKruzenPalette
+import com.example.xiyu.ui.theme.LocalKruzenUiTokens
 import com.example.xiyu.ui.theme.XIYUUploaderTheme
 import com.example.xiyu.util.NotificationHelper
 import com.example.xiyu.util.OAuthHelper
@@ -49,6 +53,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val appConfig by appViewModel.repository.dbHelper.configState.collectAsState()
             XIYUUploaderTheme(themeSettings = appConfig.themeSettings) {
+                val palette = LocalKruzenPalette.current
+                val tokens = LocalKruzenUiTokens.current
                 val repository = appViewModel.repository
                 val currentUser by repository.currentUser.collectAsState()
                 val rateLimit by repository.rateLimit.collectAsState()
@@ -105,10 +111,13 @@ class MainActivity : ComponentActivity() {
 
                 CompositionLocalProvider(LocalToastController provides toastController) {
                     Box(modifier = Modifier.fillMaxSize()) {
+                        KruzenGlassBackdrop()
+
                         Scaffold(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .navigationBarsPadding(),
+                            containerColor = if (tokens.isGlass) Color.Transparent else palette.cream,
                             snackbarHost = { SnackbarHost(snackbarHostState) },
                             topBar = {
                                 Topbar(
@@ -116,6 +125,14 @@ class MainActivity : ComponentActivity() {
                                     rateLimit = rateLimit,
                                     currentScreen = currentScreen.route,
                                     downloadsCount = downloads.size,
+                                    themeSettings = appConfig.themeSettings,
+                                    onUpdateThemeSettings = { updatedTheme ->
+                                        lifecycleScope.launch {
+                                            repository.dbHelper.saveConfig(
+                                                appConfig.copy(themeSettings = updatedTheme)
+                                            )
+                                        }
+                                    },
                                     onNavigate = { screen ->
                                         currentScreen = screen
                                     }

@@ -58,12 +58,16 @@ fun CiCdMonitorScreen(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val toastController = LocalToastController.current
     val state by appViewModel.cicdState.collectAsState()
 
-    var repoDropdownExpanded by remember { mutableStateOf(false) }
+    var selectedWorkflowFilter by remember { mutableStateOf("ALL") }
+    var runSearchQuery by remember { mutableStateOf("") }
+    var runStatusFilter by remember { mutableStateOf("ALL") }
+
     var showGenerateWorkflowDialog by remember { mutableStateOf(false) }
     var showCommitWorkflowConfirm by remember { mutableStateOf(false) }
     var isCommittingWorkflow by remember { mutableStateOf(false) }
@@ -87,8 +91,8 @@ fun CiCdMonitorScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(palette.cream)
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .background(if (tokens.isGlass) Color.Transparent else palette.cream)
+            .padding(horizontal = if (tokens.isCompact) 12.dp else 16.dp, vertical = if (tokens.isCompact) 8.dp else 10.dp)
             .testTag("cicd_monitor_screen")
     ) {
         // Header
@@ -135,113 +139,139 @@ fun CiCdMonitorScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Repo Selector + Workflow Generator Button
+        // Searchable Repo Selector + Workflow Generator Button
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(modifier = Modifier.weight(1f)) {
-                Surface(
-                    onClick = { repoDropdownExpanded = true },
-                    shape = RoundedCornerShape(12.dp),
-                    color = BrandCardBg,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, BrandBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Folder, contentDescription = null, tint = BrandRose, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = selectedRepo?.fullName ?: "Pilih Repositori...",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = BrandDark,
-                                maxLines = 1
-                            )
-                        }
-                        Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = BrandDark)
-                    }
-                }
-
-                DropdownMenu(
-                    expanded = repoDropdownExpanded,
-                    onDismissRequest = { repoDropdownExpanded = false }
-                ) {
-                    state.repos.forEach { repo ->
-                        DropdownMenuItem(
-                            text = { Text(repo.fullName, fontSize = 13.sp) },
-                            onClick = {
-                                repoDropdownExpanded = false
-                                appViewModel.selectCiCdRepo(repo)
-                            }
-                        )
-                    }
-                }
-            }
+            SearchableDropdownField(
+                title = "Pilih Repositori CI/CD",
+                items = state.repos,
+                selectedItem = selectedRepo,
+                selectedDisplayText = selectedRepo?.fullName ?: "Pilih Repositori...",
+                itemLabel = { it.fullName },
+                itemSubtitle = { it.description ?: "Branch: ${it.defaultBranch}" },
+                itemBadge = { if (it.isPrivate) "Private" else "Public" },
+                leadingIcon = Icons.Default.Folder,
+                searchPlaceholder = "🔍 Cari repositori CI/CD...",
+                onSelect = { repo ->
+                    selectedWorkflowFilter = "ALL"
+                    runSearchQuery = ""
+                    appViewModel.selectCiCdRepo(repo)
+                },
+                modifier = Modifier.weight(1f),
+                testTagName = "cicd_repo_searchable_dropdown"
+            )
 
             Button(
                 onClick = { showGenerateWorkflowDialog = true },
                 enabled = selectedRepo != null,
-                colors = ButtonDefaults.buttonColors(containerColor = BrandDark, contentColor = BrandCream),
-                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
+                shape = RoundedCornerShape(tokens.smallCornerRadius),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 modifier = Modifier
-                    .height(48.dp)
+                    .height(44.dp)
                     .testTag("generate_workflow_btn")
             ) {
                 Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(5.dp))
-                Text("Gen Workflow", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                Text("Gen Workflow", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Searchable Workflow Selector Dropdown
+        val workflowNames = remember(state.runs) {
+            listOf("ALL") + state.runs.mapNotNull { it.name?.takeIf { n -> n.isNotBlank() } }.distinct().sorted()
+        }
+        SearchableDropdownField(
+            title = "Filter Workflow",
+            items = workflowNames,
+            selectedItem = selectedWorkflowFilter,
+            selectedDisplayText = if (selectedWorkflowFilter == "ALL") "Semua Workflow (${state.runs.size} runs)" else "Workflow: $selectedWorkflowFilter",
+            itemLabel = { wf -> if (wf == "ALL") "Semua Workflow (${state.runs.size})" else wf },
+            leadingIcon = Icons.Default.AccountTree,
+            searchPlaceholder = "🔍 Cari nama workflow...",
+            onSelect = { selectedWorkflowFilter = it },
+            modifier = Modifier.fillMaxWidth(),
+            testTagName = "cicd_workflow_searchable_dropdown"
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
 
         // Runs Summary Strip
         val successCount = state.runs.count { it.conclusion == "success" }
         val failCount = state.runs.count { it.conclusion == "failure" }
         val activeCount = state.runs.count { it.status == "queued" || it.status == "in_progress" }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            ThinHighlightBadge("Total: ${state.runs.size}")
-            ThinHighlightBadge("Sukses: $successCount", badgeColor = Color(0xFF16A34A))
-            ThinHighlightBadge("Gagal: $failCount", badgeColor = Color(0xFFDC2626))
-            if (activeCount > 0) {
-                ThinHighlightBadge("Jalan: $activeCount", badgeColor = Color(0xFFF59E0B))
+        ListSearchAndFilterBar(
+            searchQuery = runSearchQuery,
+            onSearchQueryChange = { runSearchQuery = it },
+            searchPlaceholder = "🔍 Cari workflow, branch, atau #run ID...",
+            filterOptions = listOf(
+                "ALL" to "Semua (${state.runs.size})",
+                "SUCCESS" to "Sukses ($successCount)",
+                "FAILURE" to "Gagal ($failCount)",
+                "ACTIVE" to "Berjalan ($activeCount)"
+            ),
+            selectedFilterKey = runStatusFilter,
+            onSelectFilterKey = { runStatusFilter = it },
+            searchTestTag = "cicd_runs_search_input"
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        val filteredRuns = remember(state.runs, selectedWorkflowFilter, runSearchQuery, runStatusFilter) {
+            val q = runSearchQuery.trim()
+            state.runs.filter { run ->
+                val matchesWorkflow = selectedWorkflowFilter == "ALL" || run.name == selectedWorkflowFilter
+                val isSuccess = run.conclusion == "success"
+                val isFailure = run.conclusion == "failure"
+                val isActive = run.status == "queued" || run.status == "in_progress"
+                val matchesStatus = when (runStatusFilter) {
+                    "SUCCESS" -> isSuccess
+                    "FAILURE" -> isFailure
+                    "ACTIVE" -> isActive
+                    else -> true
+                }
+                val matchesQuery = q.isEmpty() ||
+                    (run.name?.contains(q, ignoreCase = true) == true) ||
+                    (run.headBranch?.contains(q, ignoreCase = true) == true) ||
+                    run.id.toString().contains(q)
+                matchesWorkflow && matchesStatus && matchesQuery
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
         if (state.isLoadingRuns && state.runs.isEmpty()) {
             Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = BrandRose)
+                CircularProgressIndicator(color = palette.rose)
             }
-        } else if (state.runs.isEmpty()) {
+        } else if (filteredRuns.isEmpty()) {
             Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.MonitorHeart, contentDescription = null, tint = BrandRose, modifier = Modifier.size(46.dp))
+                    Icon(Icons.Default.MonitorHeart, contentDescription = null, tint = palette.rose, modifier = Modifier.size(46.dp))
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text("Belum ada riwayat workflow run.", fontWeight = FontWeight.SemiBold, color = BrandDark)
+                    Text(
+                        text = if (state.runs.isEmpty()) "Belum ada riwayat workflow run." else "Tidak ada workflow run yang cocok.",
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.dark
+                    )
                     Spacer(modifier = Modifier.height(4.dp))
-                    ThinHighlightText("Gunakan tombol \"Gen Workflow\" di atas untuk membuat .github/workflows/build.yml otomatis.")
+                    ThinHighlightText(
+                        text = if (state.runs.isEmpty()) "Gunakan tombol \"Gen Workflow\" di atas untuk membuat .github/workflows/build.yml otomatis."
+                        else "Coba ubah filter workflow, status, atau kata kunci.",
+                        color = palette.textMuted
+                    )
                 }
             }
         } else {
             LazyColumn(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)
             ) {
-                items(state.runs, key = { it.id }) { run ->
+                items(filteredRuns, key = { it.id }) { run ->
                     CiCdRunCard(
                         run = run,
                         onClick = { appViewModel.openCiCdRunDetail(run) }
@@ -366,6 +396,8 @@ private fun CiCdRunCard(
     run: WorkflowRun,
     onClick: () -> Unit
 ) {
+    val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
     val isSuccess = run.conclusion == "success"
     val isFailure = run.conclusion == "failure"
     val isActive = run.status == "queued" || run.status == "in_progress"
@@ -387,15 +419,15 @@ private fun CiCdRunCard(
 
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        color = BrandCardBg,
-        border = androidx.compose.foundation.BorderStroke(1.dp, BrandBorder),
+        shape = RoundedCornerShape(tokens.cardCornerRadius),
+        color = palette.cardBg,
+        border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("cicd_run_card_${run.id}")
     ) {
         Row(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(tokens.cardPadding),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
@@ -414,7 +446,7 @@ private fun CiCdRunCard(
                     text = run.name ?: "Workflow Run #${run.id}",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
-                    color = BrandDark,
+                    color = palette.dark,
                     maxLines = 1
                 )
                 Spacer(modifier = Modifier.height(3.dp))
@@ -424,10 +456,10 @@ private fun CiCdRunCard(
                 ) {
                     ThinHighlightBadge(statusLabel, badgeColor = statusColor)
                     ThinHighlightBadge(durationText)
-                    ThinHighlightText("Branch: ${run.headBranch ?: "main"}")
+                    ThinHighlightText("Branch: ${run.headBranch ?: "main"}", color = palette.textMuted)
                 }
             }
-            Icon(Icons.Default.ChevronRight, contentDescription = "Buka Detail", tint = BrandRose)
+            Icon(Icons.Default.ChevronRight, contentDescription = "Buka Detail", tint = palette.rose)
         }
     }
 }

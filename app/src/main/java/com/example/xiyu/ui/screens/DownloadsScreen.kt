@@ -43,6 +43,7 @@ fun DownloadsScreen(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val toastController = LocalToastController.current
@@ -50,6 +51,8 @@ fun DownloadsScreen(
     val configState by appViewModel.repository.dbHelper.configState.collectAsState()
 
     var isRefreshing by remember { mutableStateOf(false) }
+    var downloadSearchQuery by remember { mutableStateOf("") }
+    var downloadTypeFilter by remember { mutableStateOf("ALL") }
     var recordToDelete by remember { mutableStateOf<DownloadRecord?>(null) }
     var recordToInspect by remember { mutableStateOf<Pair<DownloadRecord, ByteArray>?>(null) }
     var recordPendingExport by remember { mutableStateOf<DownloadRecord?>(null) }
@@ -82,8 +85,8 @@ fun DownloadsScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(palette.cream)
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .background(if (tokens.isGlass) Color.Transparent else palette.cream)
+            .padding(horizontal = if (tokens.isCompact) 12.dp else 16.dp, vertical = if (tokens.isCompact) 8.dp else 10.dp)
             .testTag("downloads_screen")
     ) {
         // Header with Manual Refresh Control
@@ -123,9 +126,43 @@ fun DownloadsScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
-        if (downloads.isEmpty()) {
+        ListSearchAndFilterBar(
+            searchQuery = downloadSearchQuery,
+            onSearchQueryChange = { downloadSearchQuery = it },
+            searchPlaceholder = "🔍 Cari nama berkas atau repositori...",
+            filterOptions = listOf(
+                "ALL" to "Semua (${downloads.size})",
+                "apk" to "APK",
+                "zip" to "ZIP",
+                "log" to "Log",
+                "OTHER" to "Lainnya"
+            ),
+            selectedFilterKey = downloadTypeFilter,
+            onSelectFilterKey = { downloadTypeFilter = it },
+            searchTestTag = "downloads_search_input"
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        val filteredDownloads = remember(downloads, downloadSearchQuery, downloadTypeFilter) {
+            val q = downloadSearchQuery.trim()
+            downloads.filter { item ->
+                val matchesType = when (downloadTypeFilter) {
+                    "ALL" -> true
+                    "OTHER" -> item.fileType !in listOf("apk", "zip", "log")
+                    else -> item.fileType.equals(downloadTypeFilter, ignoreCase = true)
+                }
+                val matchesQuery = q.isEmpty() ||
+                    item.fileName.contains(q, ignoreCase = true) ||
+                    item.repoFullName.contains(q, ignoreCase = true) ||
+                    item.fileType.contains(q, ignoreCase = true)
+                matchesType && matchesQuery
+            }
+        }
+
+        if (filteredDownloads.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -141,27 +178,30 @@ fun DownloadsScreen(
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "Belum ada berkas tersimpan.",
+                        text = if (downloads.isEmpty()) "Belum ada berkas tersimpan." else "Tidak ada berkas yang cocok dengan filter.",
                         fontWeight = FontWeight.SemiBold,
                         color = palette.dark
                     )
                     Spacer(modifier = Modifier.height(4.dp))
-                    ThinHighlightText("Unduh artifak build atau simpan log dari tab Workflows.", color = palette.textMuted)
+                    ThinHighlightText(
+                        text = if (downloads.isEmpty()) "Unduh artifak build atau simpan log dari tab Workflows / CI/CD Monitor." else "Coba ubah kata kunci atau kategori berkas.",
+                        color = palette.textMuted
+                    )
                 }
             }
         } else {
             LazyColumn(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)
             ) {
-                items(downloads, key = { it.id }) { item ->
+                items(filteredDownloads, key = { it.id }) { item ->
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(tokens.cardCornerRadius),
                         color = palette.cardBg,
                         border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
+                        Column(modifier = Modifier.padding(tokens.cardPadding)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
                                     modifier = Modifier

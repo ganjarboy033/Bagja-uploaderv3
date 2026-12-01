@@ -339,12 +339,23 @@ enum class ThemeMode {
     DEFAULT_BRAND,
     LIGHT,
     DARK,
+    AMOLED_BLACK,
+    GLASS_LIGHT,
+    GLASS_DARK,
+    GLASS_AURORA,
     SYSTEM
+}
+
+enum class UiDensity {
+    COMPACT,
+    NYAMAN
 }
 
 data class ThemeSettingsEntity(
     val themeMode: ThemeMode = ThemeMode.DEFAULT_BRAND,
     val fontScale: Float = 1.0f,
+    val cornerRadiusDp: Int = 16,
+    val uiDensity: UiDensity = UiDensity.NYAMAN,
     val customPrimaryHex: String = "",
     val customSecondaryHex: String = "",
     val customAccentHex: String = "",

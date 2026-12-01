@@ -71,6 +71,7 @@ fun UploadScreen(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalKruzenPalette.current
+    val tokens = LocalKruzenUiTokens.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
@@ -82,7 +83,7 @@ fun UploadScreen(
         runCatching { SourceMode.valueOf(state.sourceModeName) }.getOrDefault(SourceMode.ARCHIVE)
     }
 
-    var isExistingRepoDropdownExpanded by remember { mutableStateOf(false) }
+    var stagingSelectionFilter by remember { mutableStateOf("ALL") }
     var isRefreshingRepos by remember { mutableStateOf(false) }
     var isExtracting by remember { mutableStateOf(false) }
     var intakeProgressText by remember { mutableStateOf("") }
@@ -118,9 +119,17 @@ fun UploadScreen(
 
     val chosenEntries = remember(state.entries) { state.entries.filter { it.isSelected } }
     val chosenTotalBytes = remember(chosenEntries) { chosenEntries.sumOf { it.size } }
-    val visibleEntries = remember(state.entries, state.searchFilter) {
-        if (state.searchFilter.isBlank()) state.entries
-        else state.entries.filter { it.path.contains(state.searchFilter, ignoreCase = true) }
+    val visibleEntries = remember(state.entries, state.searchFilter, stagingSelectionFilter) {
+        val q = state.searchFilter.trim()
+        state.entries.filter { entry ->
+            val matchesFilter = when (stagingSelectionFilter) {
+                "SELECTED" -> entry.isSelected
+                "UNSELECTED" -> !entry.isSelected
+                else -> true
+            }
+            val matchesQuery = q.isEmpty() || entry.path.contains(q, ignoreCase = true)
+            matchesFilter && matchesQuery
+        }
     }
     val groupedVisibleEntries = remember(visibleEntries) {
         visibleEntries.groupBy { it.path.substringBeforeLast('/', "") }
@@ -400,9 +409,9 @@ fun UploadScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(palette.cream)
+            .background(if (tokens.isGlass) androidx.compose.ui.graphics.Color.Transparent else palette.cream)
             .verticalScroll(scrollState)
-            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .padding(horizontal = if (tokens.isCompact) 14.dp else 20.dp, vertical = if (tokens.isCompact) 12.dp else 16.dp)
             .testTag("upload_screen")
     ) {
         // Back to dashboard
@@ -912,11 +921,31 @@ fun UploadScreen(
                             OutlinedTextField(
                                 value = state.searchFilter,
                                 onValueChange = { q -> appViewModel.updateUploader { it.copy(searchFilter = q) } },
-                                placeholder = { Text("Cari file...", fontSize = 11.sp) },
+                                placeholder = { Text("🔍 Cari file...", fontSize = 11.sp) },
                                 singleLine = true,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.width(135.dp)
+                                shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                modifier = Modifier.width(145.dp)
                             )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "ALL" to "Semua (${state.entries.size})",
+                                "SELECTED" to "Terpilih (${chosenEntries.size})",
+                                "UNSELECTED" to "Belum Dipilih (${state.entries.size - chosenEntries.size})"
+                            ).forEach { (key, label) ->
+                                FilterChip(
+                                    selected = stagingSelectionFilter == key,
+                                    onClick = { stagingSelectionFilter = key },
+                                    label = { Text(label, fontSize = 10.sp, maxLines = 1, softWrap = false) },
+                                    shape = RoundedCornerShape(tokens.smallCornerRadius)
+                                )
+                            }
                         }
 
                         // Bulk action bar for selected staging items
@@ -1149,40 +1178,24 @@ fun UploadScreen(
                     }
                 } else {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ExposedDropdownMenuBox(
-                            expanded = isExistingRepoDropdownExpanded,
-                            onExpandedChange = { isExistingRepoDropdownExpanded = !isExistingRepoDropdownExpanded },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            OutlinedTextField(
-                                value = state.selectedExistingRepo?.fullName ?: "Pilih repositori…",
-                                onValueChange = {},
-                                readOnly = true,
-                                label = { Text("Pilih Repositori") },
-                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = isExistingRepoDropdownExpanded) },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .menuAnchor()
-                                    .fillMaxWidth()
-                                    .testTag("select_existing_repo_dropdown")
-                            )
-                            ExposedDropdownMenu(
-                                expanded = isExistingRepoDropdownExpanded,
-                                onDismissRequest = { isExistingRepoDropdownExpanded = false }
-                            ) {
-                                state.existingRepos.forEach { repo ->
-                                    DropdownMenuItem(
-                                        text = { Text("${repo.fullName} ${if (repo.isPrivate) "(private)" else ""}") },
-                                        onClick = {
-                                            appViewModel.updateUploader {
-                                                it.copy(selectedExistingRepo = repo, branchName = repo.defaultBranch)
-                                            }
-                                            isExistingRepoDropdownExpanded = false
-                                        }
-                                    )
+                        SearchableDropdownField(
+                            title = "Pilih Repositori Target",
+                            items = state.existingRepos,
+                            selectedItem = state.selectedExistingRepo,
+                            selectedDisplayText = state.selectedExistingRepo?.fullName ?: "Pilih repositori…",
+                            itemLabel = { it.fullName },
+                            itemSubtitle = { it.description ?: "Default branch: ${it.defaultBranch}" },
+                            itemBadge = { if (it.isPrivate) "Private" else "Public" },
+                            leadingIcon = Icons.Default.Folder,
+                            searchPlaceholder = "🔍 Cari repositori tujuan...",
+                            onSelect = { repo ->
+                                appViewModel.updateUploader {
+                                    it.copy(selectedExistingRepo = repo, branchName = repo.defaultBranch)
                                 }
-                            }
-                        }
+                            },
+                            modifier = Modifier.weight(1f),
+                            testTagName = "select_existing_repo_dropdown"
+                        )
                         RefreshIconButton(
                             isRefreshing = isRefreshingRepos,
                             contentDescription = "Refresh Daftar Repositori",

@@ -2,6 +2,7 @@ package com.example.xiyu.data.api
 
 import com.example.xiyu.data.database.AppDatabaseHelper
 import com.example.xiyu.data.model.*
+import com.example.xiyu.util.NetworkLogDescriber
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
 import okhttp3.logging.HttpLoggingInterceptor
@@ -309,15 +310,27 @@ interface GitHubApiService {
                         .build()
 
                     val startNs = System.nanoTime()
+                    val actionSummary = NetworkLogDescriber.describeAction(request.method, request.url.encodedPath)
                     try {
                         val response = chain.proceed(request)
                         val durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+                        val rawApiMessage = if (response.code >= 400) {
+                            val contentType = response.header("Content-Type").orEmpty()
+                            if (contentType.contains("json", ignoreCase = true) || contentType.contains("text", ignoreCase = true) || contentType.isBlank()) {
+                                runCatching {
+                                    NetworkLogDescriber.extractGitHubErrorMessage(response.peekBody(4096).string())
+                                }.getOrDefault("")
+                            } else ""
+                        } else ""
+
                         dbHelper?.addInMemoryLog(
                             method = request.method,
                             url = request.url.encodedPath,
                             statusCode = response.code,
                             durationMs = durationMs,
-                            summary = response.message.ifEmpty { "HTTP ${response.code}" }
+                            summary = response.message.ifEmpty { "HTTP ${response.code}" },
+                            actionSummary = actionSummary,
+                            rawApiMessage = rawApiMessage
                         )
                         response
                     } catch (e: Exception) {
@@ -327,7 +340,9 @@ interface GitHubApiService {
                             url = request.url.encodedPath,
                             statusCode = 0,
                             durationMs = durationMs,
-                            summary = "Failed: ${e.message}"
+                            summary = "Failed: ${e.message}",
+                            actionSummary = actionSummary,
+                            rawApiMessage = e.localizedMessage ?: e.message ?: "Network error"
                         )
                         throw e
                     }
