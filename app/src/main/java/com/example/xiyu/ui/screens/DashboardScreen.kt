@@ -43,6 +43,7 @@ fun DashboardScreen(
     val toastController = LocalToastController.current
 
     val dashState by appViewModel.dashboardState.collectAsState()
+    val repoUpstreams by appViewModel.repoUpstreams.collectAsState()
     val repos = dashState.repos
     val isLoadingRepos = dashState.isLoading
     val rateLimit by repository.rateLimit.collectAsState()
@@ -50,6 +51,9 @@ fun DashboardScreen(
     val tokens = LocalKruzenUiTokens.current
 
     var repoToDelete by remember { mutableStateOf<GitHubRepo?>(null) }
+    var showDuplicateDialog by remember { mutableStateOf(false) }
+    var duplicateInitialSource by remember { mutableStateOf<GitHubRepo?>(null) }
+    var upstreamSyncTarget by remember { mutableStateOf<GitHubRepo?>(null) }
     var repoSearchQuery by remember { mutableStateOf("") }
     var repoPrivacyFilter by remember { mutableStateOf("ALL") }
 
@@ -69,7 +73,12 @@ fun DashboardScreen(
             .fillMaxSize()
             .background(if (tokens.isGlass) androidx.compose.ui.graphics.Color.Transparent else palette.cream)
             .verticalScroll(scrollState)
-            .padding(horizontal = if (tokens.isCompact) 14.dp else 20.dp, vertical = if (tokens.isCompact) 12.dp else 16.dp)
+            .padding(
+                start = if (tokens.isCompact) 14.dp else 20.dp,
+                end = if (tokens.isCompact) 14.dp else 20.dp,
+                top = if (tokens.isCompact) 12.dp else 16.dp,
+                bottom = 48.dp
+            )
             .testTag("dashboard_screen")
     ) {
         // Workspace greeting with Manual Refresh Control
@@ -324,7 +333,7 @@ fun DashboardScreen(
 
         Spacer(modifier = Modifier.height(18.dp))
 
-        // Repositories List with Safe Deletion
+        // Repositories List with Gandakan Repo, Scan Ulang, Upstream Sync & Safe Deletion
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -334,15 +343,48 @@ fun DashboardScreen(
                 text = "Repositori Anda (${repos.size})",
                 fontWeight = FontWeight.Bold,
                 fontSize = 16.sp,
-                color = palette.dark
+                color = palette.dark,
+                modifier = Modifier.weight(1f)
             )
-            RefreshIconButton(
-                isRefreshing = isLoadingRepos,
-                iconSize = 18.dp,
-                contentDescription = "Refresh Daftar Repositori",
-                onClick = { manualRefreshRepos() },
-                modifier = Modifier.size(34.dp)
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        duplicateInitialSource = repos.firstOrNull()
+                        showDuplicateDialog = true
+                    },
+                    shape = RoundedCornerShape(tokens.smallCornerRadius),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .height(32.dp)
+                        .testTag("dashboard_duplicate_repo_btn")
+                ) {
+                    Icon(Icons.Default.FileCopy, contentDescription = null, tint = palette.rose, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Gandakan Repo", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.dark, maxLines = 1, softWrap = false)
+                }
+
+                IconButton(
+                    onClick = {
+                        appViewModel.rescanAllRepositories { err ->
+                            if (err == null) toastController.showSuccess("Scan ulang semua tab selesai!")
+                            else toastController.showError(err)
+                        }
+                    },
+                    modifier = Modifier
+                        .size(32.dp)
+                        .testTag("dashboard_rescan_all_btn")
+                ) {
+                    Icon(Icons.Default.ManageSearch, contentDescription = "Scan Ulang Repo", tint = palette.rose, modifier = Modifier.size(19.dp))
+                }
+
+                RefreshIconButton(
+                    isRefreshing = isLoadingRepos,
+                    iconSize = 18.dp,
+                    contentDescription = "Refresh Daftar Repositori",
+                    onClick = { manualRefreshRepos() },
+                    modifier = Modifier.size(32.dp)
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -411,6 +453,7 @@ fun DashboardScreen(
             }
         } else {
             filteredRepos.forEach { repo ->
+                val upstreamInfo = repoUpstreams.firstOrNull { it.repoFullName.equals(repo.fullName, ignoreCase = true) }
                 Surface(
                     shape = RoundedCornerShape(tokens.cardCornerRadius),
                     border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
@@ -419,44 +462,81 @@ fun DashboardScreen(
                         .fillMaxWidth()
                         .padding(bottom = tokens.itemSpacing)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(tokens.cardPadding),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Folder,
-                            contentDescription = null,
-                            tint = palette.rose,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = repo.name,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 13.sp,
-                                    color = palette.dark
-                                )
-                                ThinHighlightBadge(if (repo.isPrivate) "Private" else "Public")
-                            }
-                            ThinHighlightText(
-                                text = repo.description ?: "Default branch: ${repo.defaultBranch}",
-                                maxLines = 1
-                            )
-                        }
-
-                        // Delete repo icon with confirmation dialog
-                        IconButton(
-                            onClick = { repoToDelete = repo },
-                            modifier = Modifier.size(28.dp)
+                    Column(modifier = Modifier.padding(tokens.cardPadding)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = Icons.Default.DeleteOutline,
-                                contentDescription = "Delete Repo",
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp)
+                                imageVector = Icons.Default.Folder,
+                                contentDescription = null,
+                                tint = palette.rose,
+                                modifier = Modifier.size(20.dp)
                             )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = repo.name,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp,
+                                        color = palette.dark
+                                    )
+                                    ThinHighlightBadge(if (repo.isPrivate) "Private" else "Public")
+                                }
+                                ThinHighlightText(
+                                    text = repo.description ?: "Default branch: ${repo.defaultBranch}",
+                                    maxLines = 1
+                                )
+                                if (upstreamInfo != null) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    ThinHighlightText(
+                                        text = "Upstream: ${upstreamInfo.upstreamFullName}",
+                                        color = palette.rose
+                                    )
+                                }
+                            }
+
+                            // Quick Duplicate
+                            IconButton(
+                                onClick = {
+                                    duplicateInitialSource = repo
+                                    showDuplicateDialog = true
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FileCopy,
+                                    contentDescription = "Gandakan ${repo.name}",
+                                    tint = palette.dark,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+
+                            // Quick Upstream Sync
+                            IconButton(
+                                onClick = { upstreamSyncTarget = repo },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Sync,
+                                    contentDescription = "Upstream Sync ${repo.name}",
+                                    tint = palette.rose,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+
+                            // Delete repo icon with confirmation dialog
+                            IconButton(
+                                onClick = { repoToDelete = repo },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "Delete Repo",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -481,7 +561,7 @@ fun DashboardScreen(
                     repository.deleteRepository(owner, target.name).fold(
                         onSuccess = {
                             toastController.showSuccess("Repositori ${target.name} berhasil dihapus!")
-                            manualRefreshRepos()
+                            appViewModel.rescanAllRepositories()
                         },
                         onFailure = { err ->
                             toastController.showError("Gagal menghapus repositori: ${err.localizedMessage}")
@@ -490,6 +570,39 @@ fun DashboardScreen(
                 }
             },
             onDismiss = { repoToDelete = null }
+        )
+    }
+
+    // Modal: Gandakan Repo Otomatis
+    if (showDuplicateDialog) {
+        DuplicateRepoDialog(
+            appViewModel = appViewModel,
+            ownRepos = repos,
+            initialSourceRepo = duplicateInitialSource,
+            ownerLogin = currentUser?.login ?: "user",
+            onDismiss = { showDuplicateDialog = false },
+            onDuplicated = { created ->
+                showDuplicateDialog = false
+                toastController.showSuccess("Repo ${created.fullName} berhasil digandakan!")
+                appViewModel.rescanAllRepositories()
+            }
+        )
+    }
+
+    // Modal: Upstream Sync
+    if (upstreamSyncTarget != null) {
+        val target = upstreamSyncTarget!!
+        val saved = repoUpstreams.firstOrNull { it.repoFullName.equals(target.fullName, ignoreCase = true) }
+        UpstreamSyncDialog(
+            appViewModel = appViewModel,
+            targetRepo = target,
+            savedUpstream = saved,
+            onDismiss = { upstreamSyncTarget = null },
+            onSynced = { msg ->
+                upstreamSyncTarget = null
+                toastController.showSuccess(msg)
+                appViewModel.rescanAllRepositories()
+            }
         )
     }
 }

@@ -435,3 +435,106 @@ data class PendingImportConflict(
     val incomingEntry: FileEntry
 )
 
+data class WorkflowDispatchRequest(
+    val ref: String,
+    val inputs: Map<String, String>? = null
+)
+
+data class WorkflowTemplateOptions(
+    val branchName: String = "main",
+    val enablePush: Boolean = true,
+    val enablePullRequest: Boolean = true,
+    val enableWorkflowDispatch: Boolean = true,
+    val enableSchedule: Boolean = false,
+    val scheduleCron: String = "0 0 * * *",
+    val buildTask: String = "assembleDebug",
+    val javaVersion: String = "21"
+)
+
+data class SplitBatchPart(
+    val partIndex: Int, // 1-based display index (1, 2, 3...)
+    val repoMode: String = "existing", // "new" or "existing"
+    val repoName: String = "",
+    val repoDescription: String = "",
+    val isPrivate: Boolean = true,
+    val selectedExistingRepo: GitHubRepo? = null,
+    val branchName: String = "main",
+    val commitMessage: String = "Batch part commit via kruzenlab-uploader ⚡"
+)
+
+data class BuildGarbageScanResult(
+    val totalFiles: Int,
+    val garbagePaths: Set<String>,
+    val garbageBytes: Long,
+    val oversizedWarningPaths: Set<String>, // >= 25 MB warning
+    val overLimitPaths: Set<String> // >= 50 MB HTTP 422 risk
+)
+
+data class RepoUpstreamEntity(
+    val repoFullName: String,
+    val upstreamFullName: String,
+    val copiedBranches: String = "main",
+    val lastSyncedAt: Long = 0L
+)
+
+data class UpstreamDiffResult(
+    val upstreamFullName: String,
+    val targetBranch: String,
+    val behindBy: Int,
+    val aheadBy: Int,
+    val status: String,
+    val summaryMessage: String
+)
+
+data class DuplicateRepoOptions(
+    val sourceOwner: String,
+    val sourceRepo: String,
+    val newRepoName: String,
+    val description: String? = null,
+    val isPrivate: Boolean = true,
+    val copyAllBranches: Boolean = false
+)
+
+data class RepoPublicKeyResponse(
+    @SerializedName("key_id") val keyId: String,
+    val key: String
+)
+
+data class RepoSecretItem(
+    val name: String,
+    @SerializedName("created_at") val createdAt: String? = null,
+    @SerializedName("updated_at") val updatedAt: String? = null
+)
+
+data class RepoSecretsListResponse(
+    @SerializedName("total_count") val totalCount: Int = 0,
+    val secrets: List<RepoSecretItem> = emptyList()
+)
+
+data class UpsertSecretRequest(
+    @SerializedName("encrypted_value") val encryptedValue: String,
+    @SerializedName("key_id") val keyId: String
+)
+
+data class AppConfigBackupPayload(
+    val version: Int = 1,
+    val exportedAt: Long = System.currentTimeMillis(),
+    val githubApiUrl: String = "https://api.github.com/",
+    val defaultBranch: String = "main",
+    val autoReadme: Boolean = true,
+    val autoLicense: String = "MIT",
+    val autoGitignore: String = "Node",
+    val useFastHighSpeedEditor: Boolean = true,
+    val enableZipDeepEditor: Boolean = true,
+    val enableSystemNotifications: Boolean = true,
+    val enableLogErrorAdvisor: Boolean = true,
+    val enableBranchCompare: Boolean = true,
+    val enableAutoInstallApk: Boolean = true,
+    val enableSmartGitignore: Boolean = true,
+    val enableRateLimitPacer: Boolean = true,
+    val enableVercelWebhook: Boolean = true,
+    val enableGlobalRepoSearch: Boolean = true,
+    val themeSettings: ThemeSettingsEntity = ThemeSettingsEntity(),
+    val webhooks: List<RepoWebhookEntity> = emptyList()
+)
+

@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -126,6 +128,55 @@ fun DebugPanelScreen(
     var showResetDbConfirmDialog by remember { mutableStateOf(false) }
     var showSaveConfigConfirmDialog by remember { mutableStateOf(false) }
     var selectedLogForAdvice by remember { mutableStateOf<NetworkLogRecord?>(null) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                runCatching {
+                    val json = repository.dbHelper.exportConfigBackupJson()
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("Tidak bisa menulis ke lokasi tujuan")
+                }.fold(
+                    onSuccess = { toastController.showSuccess("Backup konfigurasi (.json) berhasil diekspor!") },
+                    onFailure = { err -> toastController.showError("Gagal mengekspor backup: ${err.localizedMessage}") }
+                )
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val readRes = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { inp ->
+                        inp.bufferedReader(Charsets.UTF_8).readText()
+                    } ?: error("Gagal membaca berkas")
+                }
+                readRes.fold(
+                    onSuccess = { jsonText ->
+                        repository.dbHelper.importConfigBackupJson(jsonText).fold(
+                            onSuccess = { payload ->
+                                toastController.showSuccess(
+                                    "Konfigurasi dipulihkan! Tema: ${payload.themeSettings.themeMode.name}, Webhook: ${payload.webhooks.size}"
+                                )
+                            },
+                            onFailure = { err ->
+                                toastController.showError("File backup tidak valid: ${err.localizedMessage}")
+                            }
+                        )
+                    },
+                    onFailure = { err ->
+                        toastController.showError("Gagal membuka berkas JSON: ${err.localizedMessage}")
+                    }
+                )
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         repository.getRepositories().onSuccess { list ->
@@ -840,6 +891,71 @@ fun DebugPanelScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                // 5. Export & Import Backup Konfigurasi (.json via SAF)
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
+                    color = palette.cardBg,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Default.SettingsBackupRestore, contentDescription = null, tint = palette.rose, modifier = Modifier.size(20.dp))
+                            Text(
+                                text = "Backup & Restore Konfigurasi (.json)",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = palette.dark
+                            )
+                        }
+                        ThinHighlightText(
+                            text = "Ekspor atau pulihkan tema UI, 10 sakelar fitur, default branch, dan webhook Vercel (tanpa menyertakan token akun).",
+                            color = palette.textMuted
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
+                                    exportBackupLauncher.launch("kruzenlab_config_backup_$stamp.json")
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .testTag("export_config_backup_btn")
+                            ) {
+                                Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Export (.json)", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .testTag("import_config_backup_btn")
+                            ) {
+                                Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.rose)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Restore (.json)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.rose, maxLines = 1, softWrap = false)
                             }
                         }
                     }

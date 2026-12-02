@@ -5,12 +5,15 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.example.xiyu.data.model.AccountEntity
+import com.example.xiyu.data.model.AppConfigBackupPayload
 import com.example.xiyu.data.model.DownloadRecord
+import com.example.xiyu.data.model.RepoUpstreamEntity
 import com.example.xiyu.data.model.RepoWebhookEntity
 import com.example.xiyu.data.model.ThemeMode
 import com.example.xiyu.data.model.ThemeSettingsEntity
 import com.example.xiyu.data.model.UiDensity
 import com.example.xiyu.data.model.UploadQueueItem
+import com.example.xiyu.util.ConfigBackupManager
 import com.example.xiyu.util.NetworkLogDescriber
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,7 +82,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
 
     companion object {
         const val DATABASE_NAME = "kruzenlab_backend.db"
-        const val DATABASE_VERSION = 5
+        const val DATABASE_VERSION = 6
 
         private const val TABLE_CONFIG = "app_config"
         private const val COL_ID = "id"
@@ -166,6 +169,12 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         private const val COL_WH_URL = "vercel_hook_url"
         private const val COL_WH_LAST_AT = "last_deployed_at"
 
+        private const val TABLE_UPSTREAMS = "repo_upstreams"
+        private const val COL_UP_REPO = "repo_full_name"
+        private const val COL_UP_SOURCE = "upstream_full_name"
+        private const val COL_UP_BRANCHES = "copied_branches"
+        private const val COL_UP_SYNCED_AT = "last_synced_at"
+
         @Volatile
         private var instance: AppDatabaseHelper? = null
 
@@ -200,6 +209,9 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
     private val _repoWebhooks = MutableStateFlow<List<RepoWebhookEntity>>(emptyList())
     val repoWebhooks: StateFlow<List<RepoWebhookEntity>> = _repoWebhooks.asStateFlow()
 
+    private val _repoUpstreams = MutableStateFlow<List<RepoUpstreamEntity>>(emptyList())
+    val repoUpstreams: StateFlow<List<RepoUpstreamEntity>> = _repoUpstreams.asStateFlow()
+
     init {
         loadConfigSynchronously()
         refreshLogsSynchronously()
@@ -208,6 +220,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         refreshDownloadsSynchronously()
         refreshUploadQueueSynchronously()
         refreshWebhooksSynchronously()
+        refreshUpstreamsSynchronously()
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -292,6 +305,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
 
         createDownloadsAndQueueTables(db)
         createWebhooksTable(db)
+        createUpstreamsTable(db)
 
         val initialValues = ContentValues().apply {
             put(COL_ID, 1)
@@ -374,6 +388,19 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         )
     }
 
+    private fun createUpstreamsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_UPSTREAMS (
+                $COL_UP_REPO TEXT PRIMARY KEY,
+                $COL_UP_SOURCE TEXT,
+                $COL_UP_BRANCHES TEXT DEFAULT 'main',
+                $COL_UP_SYNCED_AT INTEGER DEFAULT 0
+            )
+            """.trimIndent()
+        )
+    }
+
     private fun ensureTableColumn(db: SQLiteDatabase, tableName: String, columnName: String, definition: String) {
         val existingCols = mutableSetOf<String>()
         db.rawQuery("PRAGMA table_info($tableName)", null).use { cursor ->
@@ -422,6 +449,9 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             ensureTableColumn(db, TABLE_CONFIG, COL_UI_DENSITY, "TEXT DEFAULT 'NYAMAN'")
             ensureTableColumn(db, TABLE_LOGS, COL_ACTION_SUMMARY, "TEXT DEFAULT ''")
             ensureTableColumn(db, TABLE_LOGS, COL_RAW_API_MESSAGE, "TEXT DEFAULT ''")
+        }
+        if (oldVersion < 6) {
+            createUpstreamsTable(db)
         }
     }
 
@@ -589,6 +619,70 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             cursor.close()
             _repoWebhooks.value = list
         } catch (_: Exception) {}
+    }
+
+    // Duplicate & Upstream Repo Relation CRUD
+    suspend fun saveRepoUpstream(entity: RepoUpstreamEntity) = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        val values = ContentValues().apply {
+            put(COL_UP_REPO, entity.repoFullName)
+            put(COL_UP_SOURCE, entity.upstreamFullName)
+            put(COL_UP_BRANCHES, entity.copiedBranches)
+            put(COL_UP_SYNCED_AT, entity.lastSyncedAt)
+        }
+        db.insertWithOnConflict(TABLE_UPSTREAMS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        refreshUpstreamsSynchronously()
+    }
+
+    suspend fun markUpstreamSynced(repoFullName: String) = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        val values = ContentValues().apply {
+            put(COL_UP_SYNCED_AT, System.currentTimeMillis())
+        }
+        db.update(TABLE_UPSTREAMS, values, "$COL_UP_REPO = ?", arrayOf(repoFullName))
+        refreshUpstreamsSynchronously()
+    }
+
+    fun getUpstreamForRepo(repoFullName: String): RepoUpstreamEntity? {
+        return _repoUpstreams.value.firstOrNull { it.repoFullName.equals(repoFullName, ignoreCase = true) }
+    }
+
+    private fun refreshUpstreamsSynchronously() {
+        try {
+            val db = readableDatabase
+            val cursor = db.rawQuery("SELECT * FROM $TABLE_UPSTREAMS ORDER BY $COL_UP_SYNCED_AT DESC", null)
+            val list = mutableListOf<RepoUpstreamEntity>()
+            while (cursor.moveToNext()) {
+                list.add(
+                    RepoUpstreamEntity(
+                        repoFullName = cursor.getStringOrDefault(COL_UP_REPO, ""),
+                        upstreamFullName = cursor.getStringOrDefault(COL_UP_SOURCE, ""),
+                        copiedBranches = cursor.getStringOrDefault(COL_UP_BRANCHES, "main"),
+                        lastSyncedAt = cursor.getLong(cursor.getColumnIndexOrThrow(COL_UP_SYNCED_AT))
+                    )
+                )
+            }
+            cursor.close()
+            _repoUpstreams.value = list
+        } catch (_: Exception) {}
+    }
+
+    fun exportConfigBackupJson(): String {
+        return ConfigBackupManager.exportToJson(_configState.value, _repoWebhooks.value)
+    }
+
+    suspend fun importConfigBackupJson(jsonText: String): Result<AppConfigBackupPayload> = withContext(Dispatchers.IO) {
+        val parsed = ConfigBackupManager.parseBackupJson(jsonText)
+        if (parsed.isFailure) return@withContext Result.failure(parsed.exceptionOrNull()!!)
+        val payload = parsed.getOrThrow()
+        val mergedConfig = ConfigBackupManager.mergeBackupIntoConfig(_configState.value, payload)
+        saveConfig(mergedConfig)
+        payload.webhooks.forEach { wh ->
+            if (wh.repoFullName.isNotBlank() && wh.vercelHookUrl.isNotBlank()) {
+                saveRepoWebhook(wh.repoFullName, wh.vercelHookUrl)
+            }
+        }
+        Result.success(payload)
     }
 
     // Downloads CRUD
@@ -824,6 +918,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         refreshDownloadsSynchronously()
         refreshUploadQueueSynchronously()
         refreshWebhooksSynchronously()
+        refreshUpstreamsSynchronously()
     }
 
     private fun refreshCommitsSynchronously() {

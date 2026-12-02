@@ -1,12 +1,15 @@
 package com.example.xiyu.viewmodel
 
 import android.app.Application
+import android.os.Build
 import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.*
 import com.example.xiyu.data.model.*
 import com.example.xiyu.data.repository.GitHubRepository
+import com.example.xiyu.util.PublicDownloadsHelper
+import com.example.xiyu.util.UploadGarbageFilter
 import com.example.xiyu.worker.UploadWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,6 +65,8 @@ data class UploaderUiState(
     val licenseChoice: String = "MIT",
     val gitignoreChoice: String = "Node",
     val removeGitFolders: Boolean = false,
+    val splitParts: List<SplitBatchPart> = emptyList(),
+    val assignedPartByPath: Map<String, Int> = emptyMap(),
     val isUploading: Boolean = false,
     val stageText: String = "",
     val progressPercent: Int = 0,
@@ -73,10 +78,11 @@ data class WorkflowsUiState(
     val repos: List<GitHubRepo> = emptyList(),
     val selectedRepo: GitHubRepo? = null,
     val selectedBranch: String = "main",
-    val selectedTab: Int = 0, // 0: Releases, 1: Actions CI/CD, 2: Branches
+    val selectedTab: Int = 0, // 0: Releases, 1: Actions CI/CD, 2: Branches, 3: Secrets
     val releases: List<GitHubRelease> = emptyList(),
     val workflowRuns: List<WorkflowRun> = emptyList(),
     val branches: List<GitHubBranch> = emptyList(),
+    val secrets: List<RepoSecretItem> = emptyList(),
     val isLoading: Boolean = false,
     val isAutoPolling: Boolean = false,
     val hasInitialized: Boolean = false
@@ -97,6 +103,7 @@ data class CiCdMonitorUiState(
     val isLoadingJobLog: Boolean = false,
     val artifacts: List<WorkflowArtifact> = emptyList(),
     val activeArtifactId: Long? = null,
+    val activeRawZipArtifactId: Long? = null,
     val extractedArtifactFiles: List<ExtractedArtifactFile> = emptyList(),
     val extractedFromArtifactName: String? = null
 )
@@ -128,6 +135,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     val cicdState: StateFlow<CiCdMonitorUiState> = _cicdState.asStateFlow()
 
     val downloads: StateFlow<List<DownloadRecord>> = repository.dbHelper.downloads
+    val repoUpstreams: StateFlow<List<RepoUpstreamEntity>> = repository.dbHelper.repoUpstreams
 
     private var pollingJob: Job? = null
     private var cicdPollingJob: Job? = null
@@ -167,6 +175,55 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 onFailure = { err ->
                     _dashboardState.update { it.copy(isLoading = false) }
                     onError(err.localizedMessage ?: "Gagal memuat repositori")
+                }
+            )
+        }
+    }
+
+    fun rescanAllRepositories(onDone: (String?) -> Unit = {}) {
+        viewModelScope.launch {
+            _dashboardState.update { it.copy(isLoading = true) }
+            repository.getRepositories().fold(
+                onSuccess = { list ->
+                    _dashboardState.update {
+                        it.copy(repos = list, isLoading = false, hasInitialized = true)
+                    }
+                    _explorerState.update { st ->
+                        val kept = st.selectedRepo?.let { sel -> list.find { it.fullName == sel.fullName } } ?: list.firstOrNull()
+                        st.copy(
+                            repos = list,
+                            selectedRepo = kept,
+                            selectedBranch = kept?.defaultBranch ?: st.selectedBranch,
+                            hasLoadedRepos = true
+                        )
+                    }
+                    _uploaderState.update { st ->
+                        val kept = st.selectedExistingRepo?.let { sel -> list.find { it.fullName == sel.fullName } } ?: list.firstOrNull()
+                        val updatedParts = st.splitParts.map { part ->
+                            val keptPartRepo = part.selectedExistingRepo?.let { s -> list.find { it.fullName == s.fullName } } ?: kept
+                            part.copy(selectedExistingRepo = keptPartRepo)
+                        }
+                        st.copy(existingRepos = list, selectedExistingRepo = kept, splitParts = updatedParts)
+                    }
+                    _workflowsState.update { st ->
+                        val kept = st.selectedRepo?.let { sel -> list.find { it.fullName == sel.fullName } } ?: list.firstOrNull()
+                        st.copy(
+                            repos = list,
+                            selectedRepo = kept,
+                            selectedBranch = kept?.defaultBranch ?: st.selectedBranch,
+                            hasInitialized = true
+                        )
+                    }
+                    _cicdState.update { st ->
+                        val kept = st.selectedRepo?.let { sel -> list.find { it.fullName == sel.fullName } } ?: list.firstOrNull()
+                        st.copy(repos = list, selectedRepo = kept, hasInitialized = true)
+                    }
+                    repository.fetchRateLimit()
+                    onDone(null)
+                },
+                onFailure = { err ->
+                    _dashboardState.update { it.copy(isLoading = false) }
+                    onDone(err.localizedMessage ?: "Gagal memindai ulang repositori")
                 }
             )
         }
@@ -416,22 +473,40 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             val updated = st.entries.map {
                 if (it.path == path) it.copy(isSelected = selected) else it
             }
-            st.copy(entries = updated)
+            val nextMap = st.assignedPartByPath.toMutableMap()
+            if (st.splitParts.isNotEmpty()) {
+                if (selected && !nextMap.containsKey(path)) {
+                    nextMap[path] = st.splitParts.first().partIndex
+                } else if (!selected) {
+                    nextMap.remove(path)
+                }
+            }
+            st.copy(entries = updated, assignedPartByPath = nextMap)
         }
     }
 
     fun toggleStagedFolderSelection(folderPrefix: String, selected: Boolean) {
         val normalizedPrefix = if (folderPrefix.isEmpty()) "" else folderPrefix.trimEnd('/') + "/"
         _uploaderState.update { st ->
+            val nextMap = st.assignedPartByPath.toMutableMap()
             val updated = st.entries.map { entry ->
                 val matches = if (normalizedPrefix.isEmpty()) {
                     !entry.path.contains('/')
                 } else {
                     entry.path.startsWith(normalizedPrefix)
                 }
-                if (matches) entry.copy(isSelected = selected) else entry
+                if (matches) {
+                    if (st.splitParts.isNotEmpty()) {
+                        if (selected && !nextMap.containsKey(entry.path)) {
+                            nextMap[entry.path] = st.splitParts.first().partIndex
+                        } else if (!selected) {
+                            nextMap.remove(entry.path)
+                        }
+                    }
+                    entry.copy(isSelected = selected)
+                } else entry
             }
-            st.copy(entries = updated)
+            st.copy(entries = updated, assignedPartByPath = nextMap)
         }
     }
 
@@ -439,9 +514,11 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         var removed = 0
         _uploaderState.update { st ->
             val toKeep = mutableListOf<FileEntry>()
+            val nextMap = st.assignedPartByPath.toMutableMap()
             st.entries.forEach { entry ->
                 if (entry.isSelected) {
                     removed++
+                    nextMap.remove(entry.path)
                     entry.localStagingPath?.let { path ->
                         runCatching { File(path).delete() }
                     }
@@ -451,6 +528,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             }
             st.copy(
                 entries = toKeep,
+                assignedPartByPath = nextMap,
                 totalStagedBytes = toKeep.sumOf { it.size }
             )
         }
@@ -465,12 +543,193 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             repository.resetIntakeStagingDir()
             st.copy(
                 entries = emptyList(),
+                assignedPartByPath = emptyMap(),
                 archiveName = null,
                 selectedFolderName = null,
                 totalStagedBytes = 0L,
                 lastSuccessResult = null
             )
         }
+    }
+
+    fun scanStagedGarbage(): BuildGarbageScanResult = UploadGarbageFilter.scanEntries(_uploaderState.value.entries)
+
+    fun uncheckGarbagePaths(garbagePaths: Set<String>): Int {
+        if (garbagePaths.isEmpty()) return 0
+        var count = 0
+        _uploaderState.update { st ->
+            val nextMap = st.assignedPartByPath.toMutableMap()
+            val updated = st.entries.map { entry ->
+                if (entry.path in garbagePaths && entry.isSelected) {
+                    count++
+                    nextMap.remove(entry.path)
+                    entry.copy(isSelected = false)
+                } else {
+                    entry
+                }
+            }
+            st.copy(entries = updated, assignedPartByPath = nextMap)
+        }
+        return count
+    }
+
+    fun addSplitPart() {
+        _uploaderState.update { st ->
+            if (st.splitParts.isEmpty()) {
+                val baseName = st.repoName.ifBlank {
+                    st.selectedExistingRepo?.name ?: "project-batch"
+                }
+                val part1 = SplitBatchPart(
+                    partIndex = 1,
+                    repoMode = st.repoMode,
+                    repoName = st.repoName.ifBlank { "$baseName-part1" },
+                    repoDescription = st.repoDescription,
+                    isPrivate = st.isPrivate,
+                    selectedExistingRepo = st.selectedExistingRepo,
+                    branchName = st.branchName.ifBlank { "main" },
+                    commitMessage = st.commitMessage.ifBlank { "Bagian 1 via kruzenlab-uploader ⚡" }
+                )
+                val part2 = SplitBatchPart(
+                    partIndex = 2,
+                    repoMode = st.repoMode,
+                    repoName = if (st.repoMode == "new") "${baseName}-part2" else "",
+                    repoDescription = st.repoDescription,
+                    isPrivate = st.isPrivate,
+                    selectedExistingRepo = st.selectedExistingRepo,
+                    branchName = st.branchName.ifBlank { "main" },
+                    commitMessage = "Bagian 2 via kruzenlab-uploader ⚡"
+                )
+                val nextMap = mutableMapOf<String, Int>()
+                st.entries.filter { it.isSelected }.forEach { nextMap[it.path] = 1 }
+                st.copy(splitParts = listOf(part1, part2), assignedPartByPath = nextMap)
+            } else {
+                val nextIndex = (st.splitParts.maxOfOrNull { it.partIndex } ?: 1) + 1
+                val first = st.splitParts.first()
+                val nextPart = SplitBatchPart(
+                    partIndex = nextIndex,
+                    repoMode = first.repoMode,
+                    repoName = if (first.repoMode == "new") "${first.repoName.removeSuffix("-part1")}-part$nextIndex" else "",
+                    repoDescription = first.repoDescription,
+                    isPrivate = first.isPrivate,
+                    selectedExistingRepo = first.selectedExistingRepo,
+                    branchName = first.branchName,
+                    commitMessage = "Bagian $nextIndex via kruzenlab-uploader ⚡"
+                )
+                st.copy(splitParts = st.splitParts + nextPart)
+            }
+        }
+    }
+
+    fun removeSplitPart(partIndex: Int) {
+        if (partIndex <= 1) return
+        _uploaderState.update { st ->
+            val remaining = st.splitParts.filterNot { it.partIndex == partIndex }
+            if (remaining.size <= 1) {
+                // Exit split mode if back to 1 part
+                val updatedEntries = st.entries.map { entry ->
+                    if (st.assignedPartByPath[entry.path] == partIndex) entry.copy(isSelected = false) else entry
+                }
+                st.copy(splitParts = emptyList(), assignedPartByPath = emptyMap(), entries = updatedEntries)
+            } else {
+                val updatedEntries = st.entries.map { entry ->
+                    if (st.assignedPartByPath[entry.path] == partIndex) entry.copy(isSelected = false) else entry
+                }
+                val nextMap = st.assignedPartByPath.filterValues { it != partIndex }
+                st.copy(splitParts = remaining, assignedPartByPath = nextMap, entries = updatedEntries)
+            }
+        }
+    }
+
+    fun updateSplitPart(partIndex: Int, transform: (SplitBatchPart) -> SplitBatchPart) {
+        _uploaderState.update { st ->
+            st.copy(
+                splitParts = st.splitParts.map {
+                    if (it.partIndex == partIndex) transform(it) else it
+                }
+            )
+        }
+    }
+
+    fun assignEntryToPart(path: String, partIndex: Int, assign: Boolean) {
+        _uploaderState.update { st ->
+            val nextMap = st.assignedPartByPath.toMutableMap()
+            if (assign) {
+                nextMap[path] = partIndex // Mutually exclusive across all parts
+            } else if (nextMap[path] == partIndex) {
+                nextMap.remove(path)
+            }
+            val updatedEntries = st.entries.map { entry ->
+                if (entry.path == path) {
+                    entry.copy(isSelected = nextMap.containsKey(path))
+                } else {
+                    entry
+                }
+            }
+            st.copy(entries = updatedEntries, assignedPartByPath = nextMap)
+        }
+    }
+
+    fun assignFolderToPart(folderPrefix: String, partIndex: Int, assign: Boolean) {
+        val normalizedPrefix = if (folderPrefix.isEmpty()) "" else folderPrefix.trimEnd('/') + "/"
+        _uploaderState.update { st ->
+            val nextMap = st.assignedPartByPath.toMutableMap()
+            val updatedEntries = st.entries.map { entry ->
+                val matches = if (normalizedPrefix.isEmpty()) {
+                    !entry.path.contains('/')
+                } else {
+                    entry.path.startsWith(normalizedPrefix)
+                }
+                if (matches) {
+                    if (assign) {
+                        nextMap[entry.path] = partIndex
+                    } else if (nextMap[entry.path] == partIndex) {
+                        nextMap.remove(entry.path)
+                    }
+                    entry.copy(isSelected = nextMap.containsKey(entry.path))
+                } else {
+                    entry
+                }
+            }
+            st.copy(entries = updatedEntries, assignedPartByPath = nextMap)
+        }
+    }
+
+    fun autoSplitStagedFiles(): Map<Int, Int> {
+        val st = _uploaderState.value
+        val parts = st.splitParts
+        if (parts.isEmpty()) return emptyMap()
+        val eligible = st.entries.filter { it.isSelected || st.assignedPartByPath.containsKey(it.path) }
+            .ifEmpty { st.entries }
+        if (eligible.isEmpty()) return emptyMap()
+
+        // Balance roughly by file count & byte size evenly across parts
+        val sortedBySizeDesc = eligible.sortedByDescending { it.size }
+        val partByteTotals = LongArray(parts.size)
+        val partCounts = IntArray(parts.size)
+        val nextMap = mutableMapOf<String, Int>()
+        val partIndices = parts.map { it.partIndex }
+
+        sortedBySizeDesc.forEach { entry ->
+            var bestBucket = 0
+            for (i in 1 until parts.size) {
+                if (partByteTotals[i] < partByteTotals[bestBucket] ||
+                    (partByteTotals[i] == partByteTotals[bestBucket] && partCounts[i] < partCounts[bestBucket])
+                ) {
+                    bestBucket = i
+                }
+            }
+            partByteTotals[bestBucket] += entry.size
+            partCounts[bestBucket] += 1
+            nextMap[entry.path] = partIndices[bestBucket]
+        }
+
+        _uploaderState.update { cur ->
+            val updatedEntries = cur.entries.map { entry ->
+                entry.copy(isSelected = nextMap.containsKey(entry.path))
+            }
+            cur.copy(entries = updatedEntries, assignedPartByPath = nextMap)
+        }
+        return parts.mapIndexed { idx, part -> part.partIndex to partCounts[idx] }.toMap()
     }
 
     fun refreshUploaderRepos() {
@@ -618,6 +877,214 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun enqueueSequentialSplitUpload(
+        defaultOwner: String,
+        onError: (String) -> Unit,
+        onQueued: (Int) -> Unit
+    ) {
+        val snapshot = _uploaderState.value
+        val parts = snapshot.splitParts
+        if (parts.isEmpty()) {
+            onError("Tambahkan minimal 2 bagian atau gunakan mode upload tunggal.")
+            return
+        }
+
+        val entryByPath = snapshot.entries.associateBy { it.path }
+        val nonEmptyParts = parts.mapNotNull { part ->
+            val files = snapshot.assignedPartByPath.entries
+                .filter { it.value == part.partIndex }
+                .mapNotNull { entryByPath[it.key] }
+            if (files.isEmpty()) null else part to files
+        }
+        if (nonEmptyParts.isEmpty()) {
+            onError("Belum ada berkas yang ditetapkan ke Bagian 1, 2, dst.")
+            return
+        }
+
+        viewModelScope.launch {
+            _uploaderState.update {
+                it.copy(
+                    isUploading = true,
+                    progressPercent = 3,
+                    stageText = "Menyiapkan ${nonEmptyParts.size} antrean bagian berurutan...",
+                    lastSuccessResult = null
+                )
+            }
+
+            try {
+                val partTotal = nonEmptyParts.size
+                val createdNewRepos = mutableSetOf<String>()
+                val workRequests = mutableListOf<OneTimeWorkRequest>()
+                val modeName = snapshot.archiveMode.name
+                val constraints = Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+
+                nonEmptyParts.forEachIndexed { idx, (part, files) ->
+                    val targetOwner: String
+                    val targetRepo: String
+                    if (part.repoMode == "new") {
+                        val cleanNew = part.repoName.trim().replace("\\s+".toRegex(), "-")
+                        if (cleanNew.isBlank()) {
+                            _uploaderState.update { it.copy(isUploading = false, stageText = "") }
+                            onError("Nama repositori baru untuk Bagian ${part.partIndex} kosong.")
+                            return@launch
+                        }
+                        targetOwner = defaultOwner
+                        targetRepo = cleanNew
+                        if (createdNewRepos.add("$targetOwner/$targetRepo")) {
+                            _uploaderState.update { it.copy(stageText = "Membuat repo $targetRepo untuk Bagian ${part.partIndex}...") }
+                            val createRes = repository.createRepository(targetRepo, part.repoDescription, part.isPrivate)
+                            if (createRes.isFailure) {
+                                val msg = createRes.exceptionOrNull()?.localizedMessage ?: "Gagal membuat repo $targetRepo"
+                                _uploaderState.update { it.copy(isUploading = false, stageText = "") }
+                                onError(msg)
+                                return@launch
+                            }
+                        }
+                    } else {
+                        val sel = part.selectedExistingRepo ?: snapshot.selectedExistingRepo
+                        if (sel == null) {
+                            _uploaderState.update { it.copy(isUploading = false, stageText = "") }
+                            onError("Pilih repositori tujuan untuk Bagian ${part.partIndex}.")
+                            return@launch
+                        }
+                        targetOwner = sel.fullName.substringBefore('/')
+                        targetRepo = sel.name
+                    }
+
+                    val batchId = UUID.randomUUID().toString()
+                    val stagingDir = File(repository.getStagingDir(), batchId).apply { mkdirs() }
+                    val branch = part.branchName.trim().ifBlank { "main" }
+                    val commitMsg = part.commitMessage.trim().ifBlank { "Bagian ${idx + 1}/$partTotal via kruzenlab-uploader" }
+
+                    val queueItems = withContext(Dispatchers.IO) {
+                        files.mapIndexed { fIdx, entry ->
+                            val stageFile = File(stagingDir, "item_${fIdx}.bin")
+                            val existingPath = entry.localStagingPath
+                            if (!existingPath.isNullOrBlank() && File(existingPath).exists()) {
+                                FileInputStream(File(existingPath)).use { fis ->
+                                    FileOutputStream(stageFile).use { fos ->
+                                        fis.copyTo(fos, bufferSize = 16 * 1024)
+                                    }
+                                }
+                            } else {
+                                val decodedBytes = try {
+                                    Base64.decode(entry.contentBase64, Base64.DEFAULT)
+                                } catch (_: Exception) {
+                                    entry.contentBase64.toByteArray(Charsets.UTF_8)
+                                }
+                                stageFile.writeBytes(decodedBytes)
+                            }
+                            UploadQueueItem(
+                                batchId = batchId,
+                                owner = targetOwner,
+                                repo = targetRepo,
+                                branch = branch,
+                                commitMessage = commitMsg,
+                                uploadMode = modeName,
+                                filePath = entry.path,
+                                localStagingPath = stageFile.absolutePath,
+                                sizeBytes = stageFile.length(),
+                                status = "PENDING"
+                            )
+                        }
+                    }
+                    repository.dbHelper.enqueueUploadBatch(queueItems)
+
+                    val req = OneTimeWorkRequestBuilder<UploadWorker>()
+                        .setInputData(
+                            workDataOf(
+                                UploadWorker.KEY_BATCH_ID to batchId,
+                                UploadWorker.KEY_PART_INDEX to (idx + 1),
+                                UploadWorker.KEY_PART_TOTAL to partTotal
+                            )
+                        )
+                        .setConstraints(constraints)
+                        .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                        .build()
+                    workRequests.add(req)
+                }
+
+                var continuation = workManager.beginUniqueWork(
+                    "kruzenlab_split_upload",
+                    ExistingWorkPolicy.REPLACE,
+                    workRequests.first()
+                )
+                for (i in 1 until workRequests.size) {
+                    continuation = continuation.then(workRequests[i])
+                }
+                continuation.enqueue()
+
+                _uploaderState.update { it.copy(activeBatchWorkId = workRequests.first().id.toString()) }
+                onQueued(partTotal)
+
+                var totalUploadedFiles = 0
+                var finalSha: String? = null
+                var finalFullName: String? = null
+
+                for ((partIdx, req) in workRequests.withIndex()) {
+                    var partDone = false
+                    var partError: String? = null
+                    workManager.getWorkInfoByIdFlow(req.id).takeWhile { !partDone }.collect { info ->
+                        if (info != null) {
+                            val stage = info.progress.getString(UploadWorker.KEY_STAGE)
+                            val rawPct = info.progress.getInt(UploadWorker.KEY_PROGRESS, -1)
+                            val overallPct = if (rawPct >= 0) {
+                                (((partIdx * 100) + rawPct) / workRequests.size).coerceIn(1, 99)
+                            } else -1
+                            if (!stage.isNullOrBlank() || overallPct >= 0) {
+                                _uploaderState.update {
+                                    it.copy(
+                                        stageText = stage ?: it.stageText,
+                                        progressPercent = if (overallPct >= 0) overallPct else it.progressPercent
+                                    )
+                                }
+                            }
+                            when (info.state) {
+                                WorkInfo.State.SUCCEEDED -> {
+                                    finalSha = info.outputData.getString(UploadWorker.KEY_COMMIT_SHA)
+                                    finalFullName = info.outputData.getString(UploadWorker.KEY_FULL_NAME)
+                                    totalUploadedFiles += info.outputData.getInt(UploadWorker.KEY_FILE_COUNT, 0)
+                                    partDone = true
+                                }
+                                WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
+                                    partError = info.outputData.getString(UploadWorker.KEY_ERROR)
+                                        ?: "Bagian ${partIdx + 1}/$partTotal terhenti"
+                                    partDone = true
+                                }
+                                else -> {}
+                            }
+                        }
+                    }
+                    if (partError != null) {
+                        _uploaderState.update { it.copy(isUploading = false, stageText = partError!!) }
+                        onError(partError!!)
+                        return@launch
+                    }
+                }
+
+                _uploaderState.update {
+                    it.copy(
+                        isUploading = false,
+                        progressPercent = 100,
+                        stageText = "Semua $partTotal bagian selesai di-push berurutan!",
+                        lastSuccessResult = CommitResult(
+                            success = true,
+                            commitSha = finalSha,
+                            fullName = finalFullName,
+                            fileCount = totalUploadedFiles
+                        )
+                    )
+                }
+                rescanAllRepositories()
+            } catch (e: Exception) {
+                _uploaderState.update { it.copy(isUploading = false) }
+                onError(e.localizedMessage ?: "Gagal memulai Split Batch Upload")
+            }
+        }
+    }
+
     // Workflows & Conditional Polling (only when queued or in_progress)
     fun ensureWorkflowsInitialized() {
         if (!_workflowsState.value.hasInitialized) {
@@ -660,6 +1127,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             0 -> st.releases.isEmpty()
             1 -> st.workflowRuns.isEmpty()
             2 -> st.branches.isEmpty()
+            3 -> st.secrets.isEmpty()
             else -> false
         }
         if (needsInitial) {
@@ -674,10 +1142,32 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 selectedBranch = repo.defaultBranch,
                 releases = emptyList(),
                 workflowRuns = emptyList(),
-                branches = emptyList()
+                branches = emptyList(),
+                secrets = emptyList()
             )
         }
         refreshActiveWorkflowTab()
+    }
+
+    fun syncSelectedRepoToWorkflows(repo: GitHubRepo, tabIndex: Int = 3) {
+        val current = _workflowsState.value.selectedRepo
+        if (current?.fullName == repo.fullName) {
+            selectWorkflowTab(tabIndex)
+        } else {
+            _workflowsState.update {
+                it.copy(
+                    selectedRepo = repo,
+                    selectedBranch = repo.defaultBranch,
+                    selectedTab = tabIndex,
+                    releases = emptyList(),
+                    workflowRuns = emptyList(),
+                    branches = emptyList(),
+                    secrets = emptyList(),
+                    hasInitialized = true
+                )
+            }
+            refreshActiveWorkflowTab()
+        }
     }
 
     fun syncWorkflowBranchSelection(branchName: String) {
@@ -789,7 +1279,62 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                         }
                     )
                 }
+                3 -> {
+                    repository.getRepoSecrets(owner, repo.name).fold(
+                        onSuccess = { secretList ->
+                            _workflowsState.update { it.copy(secrets = secretList, isLoading = false) }
+                            onSuccess()
+                        },
+                        onFailure = { err ->
+                            _workflowsState.update { it.copy(isLoading = false) }
+                            onError(err.localizedMessage ?: "Gagal memuat Actions Secrets")
+                        }
+                    )
+                }
             }
+        }
+    }
+
+    fun upsertWorkflowSecret(
+        secretName: String,
+        secretValue: String,
+        onError: (String) -> Unit,
+        onSuccess: () -> Unit
+    ) {
+        val repo = _workflowsState.value.selectedRepo ?: return
+        val owner = repo.fullName.substringBefore('/')
+        viewModelScope.launch {
+            repository.upsertRepoSecret(owner, repo.name, secretName, secretValue).fold(
+                onSuccess = {
+                    refreshActiveWorkflowTab()
+                    onSuccess()
+                },
+                onFailure = { err ->
+                    onError(err.localizedMessage ?: "Gagal menyimpan secret")
+                }
+            )
+        }
+    }
+
+    fun deleteWorkflowSecret(
+        secretName: String,
+        onError: (String) -> Unit,
+        onSuccess: () -> Unit
+    ) {
+        val repo = _workflowsState.value.selectedRepo ?: return
+        val owner = repo.fullName.substringBefore('/')
+        viewModelScope.launch {
+            repository.deleteRepoSecret(owner, repo.name, secretName).fold(
+                onSuccess = {
+                    _workflowsState.update { st ->
+                        st.copy(secrets = st.secrets.filterNot { it.name.equals(secretName, ignoreCase = true) })
+                    }
+                    onSuccess()
+                },
+                onFailure = { err ->
+                    onError(err.localizedMessage ?: "Gagal menghapus secret")
+                }
+            )
         }
     }
 
@@ -974,15 +1519,42 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
     fun extractCiCdArtifactToCache(
         artifact: WorkflowArtifact,
+        saveExtractedToPublicDownloads: Boolean = true,
         onError: (String) -> Unit,
-        onSuccess: (List<ExtractedArtifactFile>) -> Unit
+        onSuccess: (files: List<ExtractedArtifactFile>, savedPublicCount: Int) -> Unit
     ) {
         val repo = _cicdState.value.selectedRepo ?: return
+        val runId = _cicdState.value.selectedRun?.id
         val owner = repo.fullName.substringBefore('/')
         viewModelScope.launch {
             _cicdState.update { it.copy(activeArtifactId = artifact.id, extractedArtifactFiles = emptyList()) }
             repository.downloadAndExtractArtifactToCache(owner, repo.name, artifact).fold(
                 onSuccess = { files ->
+                    var savedPublicCount = 0
+                    if (saveExtractedToPublicDownloads) {
+                        val ctx = getApplication<Application>().applicationContext
+                        withContext(Dispatchers.IO) {
+                            files.forEach { fileItem ->
+                                val src = File(fileItem.localCachePath)
+                                if (src.exists()) {
+                                    repository.saveFileBytesToInternalDownloads(
+                                        repoFullName = repo.fullName,
+                                        fileName = fileItem.name,
+                                        bytes = src.readBytes(),
+                                        sourceRunId = runId
+                                    )
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        val pubRes = PublicDownloadsHelper.saveFileToPublicDownloads(
+                                            context = ctx,
+                                            sourceFile = src,
+                                            fileName = fileItem.name
+                                        )
+                                        if (pubRes.isSuccess) savedPublicCount++
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _cicdState.update {
                         it.copy(
                             activeArtifactId = null,
@@ -990,11 +1562,45 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                             extractedFromArtifactName = artifact.name
                         )
                     }
-                    onSuccess(files)
+                    onSuccess(files, savedPublicCount)
                 },
                 onFailure = { err ->
                     _cicdState.update { it.copy(activeArtifactId = null) }
                     onError(err.localizedMessage ?: "Gagal mengunduh/ekstrak artifact")
+                }
+            )
+        }
+    }
+
+    fun downloadRawCiCdArtifactZip(
+        artifact: WorkflowArtifact,
+        onError: (String) -> Unit,
+        onSuccess: (record: DownloadRecord, savedToPublicDownloads: Boolean) -> Unit
+    ) {
+        val repo = _cicdState.value.selectedRepo ?: return
+        val runId = _cicdState.value.selectedRun?.id ?: 0L
+        val owner = repo.fullName.substringBefore('/')
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            _cicdState.update { it.copy(activeRawZipArtifactId = artifact.id) }
+            repository.downloadArtifactToInternalStorage(owner, repo.name, artifact, runId).fold(
+                onSuccess = { rec ->
+                    var savedPublic = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val pubRes = PublicDownloadsHelper.saveFileToPublicDownloads(
+                            context = ctx,
+                            sourceFile = File(rec.localPath),
+                            fileName = rec.fileName,
+                            mimeType = "application/zip"
+                        )
+                        savedPublic = pubRes.isSuccess
+                    }
+                    _cicdState.update { it.copy(activeRawZipArtifactId = null) }
+                    onSuccess(rec, savedPublic)
+                },
+                onFailure = { err ->
+                    _cicdState.update { it.copy(activeRawZipArtifactId = null) }
+                    onError(err.localizedMessage ?: "Gagal mengunduh file ZIP artifak")
                 }
             )
         }
@@ -1010,6 +1616,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 rawJobLog = "",
                 artifacts = emptyList(),
                 activeArtifactId = null,
+                activeRawZipArtifactId = null,
                 extractedArtifactFiles = emptyList(),
                 extractedFromArtifactName = null
             )
@@ -1043,6 +1650,81 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 repository.saveFileBytesToInternalDownloads(repoFullName, file.name, src.readBytes(), runId)
             }
             onDone(res)
+        }
+    }
+
+    fun publishRunAsRelease(
+        run: WorkflowRun,
+        tagName: String,
+        releaseTitle: String,
+        releaseNotes: String,
+        prerelease: Boolean,
+        onProgress: (String) -> Unit,
+        onError: (String) -> Unit,
+        onSuccess: (GitHubRelease, Int) -> Unit
+    ) {
+        val repo = _cicdState.value.selectedRepo ?: run {
+            onError("Repositori aktif tidak ditemukan")
+            return
+        }
+        val owner = repo.fullName.substringBefore('/')
+        viewModelScope.launch {
+            try {
+                onProgress("Memeriksa artifak build Run #${run.id}...")
+                val artifacts = repository.getWorkflowArtifacts(owner, repo.name, run.id)
+                    .getOrElse { err ->
+                        onError(err.localizedMessage ?: "Gagal membaca artifak build")
+                        return@launch
+                    }
+                    .filter { !it.expired }
+
+                val attachments = mutableListOf<ReleaseAssetAttachment>()
+                for (artifact in artifacts) {
+                    onProgress("Mengekstrak ${artifact.name}.zip untuk mencari .apk...")
+                    val extracted = repository.downloadAndExtractArtifactToCache(owner, repo.name, artifact)
+                        .getOrDefault(emptyList())
+                    val apkFiles = extracted.filter { it.isApk }
+                    if (apkFiles.isNotEmpty()) {
+                        apkFiles.forEach { apk ->
+                            attachments.add(
+                                ReleaseAssetAttachment(
+                                    displayName = apk.name,
+                                    localFilePath = apk.localCachePath,
+                                    sizeBytes = apk.sizeBytes
+                                )
+                            )
+                        }
+                        break
+                    }
+                }
+
+                if (attachments.isEmpty()) {
+                    onProgress("Tidak ada .apk di artifak — membuat Release metadata saja...")
+                }
+
+                val relRes = repository.createReleaseWithAssets(
+                    owner = owner,
+                    repo = repo.name,
+                    tagName = tagName.trim(),
+                    name = releaseTitle.trim().ifBlank { tagName.trim() },
+                    body = releaseNotes.trim(),
+                    prerelease = prerelease,
+                    assets = attachments,
+                    onProgress = onProgress
+                )
+                repository.clearCiCdArtifactCache()
+                relRes.fold(
+                    onSuccess = { rel ->
+                        onSuccess(rel, attachments.size)
+                    },
+                    onFailure = { err ->
+                        onError(err.localizedMessage ?: "Gagal mempublikasikan Release")
+                    }
+                )
+            } catch (e: Exception) {
+                repository.clearCiCdArtifactCache()
+                onError(e.localizedMessage ?: "Terjadi kesalahan saat Jadikan Release")
+            }
         }
     }
 }

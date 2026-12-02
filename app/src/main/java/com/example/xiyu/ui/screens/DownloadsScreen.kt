@@ -1,8 +1,10 @@
 package com.example.xiyu.ui.screens
 
 import android.content.Intent
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -27,6 +29,7 @@ import androidx.core.content.FileProvider
 import com.example.xiyu.data.model.DownloadRecord
 import com.example.xiyu.ui.components.*
 import com.example.xiyu.ui.theme.*
+import com.example.xiyu.util.PublicDownloadsHelper
 import com.example.xiyu.util.ZipExtractor
 import com.example.xiyu.viewmodel.AppStateViewModel
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +59,8 @@ fun DownloadsScreen(
     var recordToDelete by remember { mutableStateOf<DownloadRecord?>(null) }
     var recordToInspect by remember { mutableStateOf<Pair<DownloadRecord, ByteArray>?>(null) }
     var recordPendingExport by remember { mutableStateOf<DownloadRecord?>(null) }
+    var busyExtractId by remember { mutableStateOf<Long?>(null) }
+    var busyPublicSaveId by remember { mutableStateOf<Long?>(null) }
 
     val exportDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
@@ -110,7 +115,7 @@ fun DownloadsScreen(
                     fontSize = 20.sp,
                     color = palette.dark
                 )
-                ThinHighlightText("Penyimpanan internal untuk APK, ZIP Actions & Build Logs.", color = palette.textMuted)
+                ThinHighlightText("Ekstrak (Unzip) atau simpan ZIP utuh langsung ke folder Download/ HP.", color = palette.textMuted)
             }
 
             RefreshIconButton(
@@ -198,7 +203,7 @@ fun DownloadsScreen(
                     Surface(
                         shape = RoundedCornerShape(tokens.cardCornerRadius),
                         color = palette.cardBg,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
+                        border = BorderStroke(1.dp, palette.border),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(tokens.cardPadding)) {
@@ -274,15 +279,152 @@ fun DownloadsScreen(
                                             containerColor = Color(0xFF15803D),
                                             contentColor = Color.White
                                         ),
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = RoundedCornerShape(tokens.smallCornerRadius),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                         modifier = Modifier
-                                            .height(32.dp)
+                                            .height(34.dp)
                                             .testTag("install_apk_btn_${item.id}")
                                     ) {
                                         Icon(Icons.Default.Android, null, modifier = Modifier.size(14.dp))
                                         Spacer(modifier = Modifier.width(4.dp))
                                         Text("Instal APK", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                                    }
+                                }
+
+                                if (item.fileType == "zip") {
+                                    Button(
+                                        onClick = {
+                                            scope.launch {
+                                                busyExtractId = item.id
+                                                toastController.showInfo("Mengekstrak ${item.fileName} ke Downloads & Download/ HP...", isLoading = true)
+                                                appViewModel.repository.extractZipDownloadEntry(item).fold(
+                                                    onSuccess = { list ->
+                                                        var pubCount = 0
+                                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                                            withContext(Dispatchers.IO) {
+                                                                list.forEach { rec ->
+                                                                    val res = PublicDownloadsHelper.saveFileToPublicDownloads(
+                                                                        context = context,
+                                                                        sourceFile = File(rec.localPath),
+                                                                        fileName = rec.fileName
+                                                                    )
+                                                                    if (res.isSuccess) pubCount++
+                                                                }
+                                                            }
+                                                        }
+                                                        busyExtractId = null
+                                                        val msg = if (pubCount > 0) {
+                                                            "Berhasil ekstrak ${list.size} berkas ke tab Downloads & folder Download/ HP!"
+                                                        } else {
+                                                            "Berhasil mengekstrak ${list.size} berkas ke tab Downloads!"
+                                                        }
+                                                        toastController.showSuccess(msg)
+                                                    },
+                                                    onFailure = { err ->
+                                                        busyExtractId = null
+                                                        toastController.showError("Gagal ekstrak: ${err.localizedMessage}")
+                                                    }
+                                                )
+                                            }
+                                        },
+                                        enabled = busyExtractId == null && busyPublicSaveId == null,
+                                        colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
+                                        shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
+                                        modifier = Modifier
+                                            .height(34.dp)
+                                            .testTag("downloads_extract_zip_btn_${item.id}")
+                                    ) {
+                                        if (busyExtractId == item.id) {
+                                            CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Icon(Icons.Default.Unarchive, null, modifier = Modifier.size(14.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Ekstrak (Unzip)", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                                        }
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                                scope.launch {
+                                                    busyPublicSaveId = item.id
+                                                    PublicDownloadsHelper.saveFileToPublicDownloads(
+                                                        context = context,
+                                                        sourceFile = File(item.localPath),
+                                                        fileName = item.fileName,
+                                                        mimeType = "application/zip"
+                                                    ).fold(
+                                                        onSuccess = { pubPath ->
+                                                            busyPublicSaveId = null
+                                                            toastController.showSuccess("ZIP utuh disimpan ke $pubPath!")
+                                                        },
+                                                        onFailure = { err ->
+                                                            busyPublicSaveId = null
+                                                            toastController.showError("Gagal simpan ZIP: ${err.localizedMessage}")
+                                                        }
+                                                    )
+                                                }
+                                            } else {
+                                                recordPendingExport = item
+                                                exportDocumentLauncher.launch(item.fileName)
+                                            }
+                                        },
+                                        enabled = busyExtractId == null && busyPublicSaveId == null,
+                                        shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
+                                        modifier = Modifier
+                                            .height(34.dp)
+                                            .testTag("downloads_save_zip_btn_${item.id}")
+                                    ) {
+                                        if (busyPublicSaveId == item.id) {
+                                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Icon(Icons.Default.Download, null, modifier = Modifier.size(14.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Unduh ZIP (Utuh)", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                                scope.launch {
+                                                    busyPublicSaveId = item.id
+                                                    PublicDownloadsHelper.saveFileToPublicDownloads(
+                                                        context = context,
+                                                        sourceFile = File(item.localPath),
+                                                        fileName = item.fileName
+                                                    ).fold(
+                                                        onSuccess = { pubPath ->
+                                                            busyPublicSaveId = null
+                                                            toastController.showSuccess("Disimpan langsung ke $pubPath!")
+                                                        },
+                                                        onFailure = { err ->
+                                                            busyPublicSaveId = null
+                                                            toastController.showError("Gagal simpan: ${err.localizedMessage}")
+                                                        }
+                                                    )
+                                                }
+                                            } else {
+                                                recordPendingExport = item
+                                                exportDocumentLauncher.launch(item.fileName)
+                                            }
+                                        },
+                                        enabled = busyPublicSaveId == null,
+                                        shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        modifier = Modifier
+                                            .height(34.dp)
+                                            .testTag("downloads_save_public_btn_${item.id}")
+                                    ) {
+                                        if (busyPublicSaveId == item.id) {
+                                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Icon(Icons.Default.Download, null, modifier = Modifier.size(14.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Simpan ke HP", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                                        }
                                     }
                                 }
 
@@ -301,39 +443,13 @@ fun DownloadsScreen(
                                             }
                                         }
                                     },
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = RoundedCornerShape(tokens.smallCornerRadius),
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                    modifier = Modifier.height(32.dp)
+                                    modifier = Modifier.height(34.dp)
                                 ) {
                                     Icon(Icons.Default.Visibility, null, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("Inspeksi", fontSize = 10.sp, maxLines = 1, softWrap = false)
-                                }
-
-                                if (item.fileType == "zip") {
-                                    Button(
-                                        onClick = {
-                                            scope.launch {
-                                                toastController.showInfo("Mengekstrak ${item.fileName}...", isLoading = true)
-                                                appViewModel.repository.extractZipDownloadEntry(item).fold(
-                                                    onSuccess = { list ->
-                                                        toastController.showSuccess("Berhasil mengekstrak ${list.size} berkas!")
-                                                    },
-                                                    onFailure = { err ->
-                                                        toastController.showError("Gagal ekstrak: ${err.localizedMessage}")
-                                                    }
-                                                )
-                                            }
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
-                                        shape = RoundedCornerShape(10.dp),
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(32.dp)
-                                    ) {
-                                        Icon(Icons.Default.Unarchive, null, modifier = Modifier.size(14.dp))
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Ekstrak", fontSize = 10.sp, maxLines = 1, softWrap = false)
-                                    }
                                 }
 
                                 OutlinedButton(
@@ -341,9 +457,9 @@ fun DownloadsScreen(
                                         recordPendingExport = item
                                         exportDocumentLauncher.launch(item.fileName)
                                     },
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = RoundedCornerShape(tokens.smallCornerRadius),
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                    modifier = Modifier.height(32.dp)
+                                    modifier = Modifier.height(34.dp)
                                 ) {
                                     Icon(Icons.Default.SaveAlt, null, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
@@ -369,14 +485,14 @@ fun DownloadsScreen(
                                             toastController.showError("Gagal membagikan file: ${e.localizedMessage}")
                                         }
                                     },
-                                    modifier = Modifier.size(32.dp)
+                                    modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(Icons.Default.Share, contentDescription = "Bagikan", tint = palette.rose, modifier = Modifier.size(16.dp))
                                 }
 
                                 IconButton(
                                     onClick = { recordToDelete = item },
-                                    modifier = Modifier.size(32.dp)
+                                    modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(Icons.Default.DeleteOutline, contentDescription = "Hapus", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                                 }

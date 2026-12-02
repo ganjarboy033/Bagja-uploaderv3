@@ -93,6 +93,7 @@ fun RepoExplorerScreen(
     var isMultiSelectMode by remember { mutableStateOf(false) }
     val selectedItemPaths = remember { mutableStateListOf<String>() }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var isScanningRepos by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         appViewModel.ensureExplorerInitialized()
@@ -151,425 +152,457 @@ fun RepoExplorerScreen(
             }
         }
     ) { innerPadding ->
-        Column(
+        val filteredContents = remember(contents, fileSearchQuery, fileTypeFilter) {
+            val q = fileSearchQuery.trim()
+            val codeExts = setOf("kt", "java", "ts", "tsx", "js", "jsx", "py", "json", "yml", "yaml", "xml", "gradle", "kts", "md", "html", "css", "sh")
+            contents.filter { item ->
+                val isDir = item.type == "dir"
+                val ext = item.name.substringAfterLast('.', "").lowercase()
+                val matchesType = when (fileTypeFilter) {
+                    "DIR" -> isDir
+                    "FILE" -> !isDir
+                    "CODE" -> !isDir && (codeExts.contains(ext) || item.name.startsWith("."))
+                    else -> true
+                }
+                val matchesQuery = q.isEmpty() || item.name.contains(q, ignoreCase = true) || item.path.contains(q, ignoreCase = true)
+                matchesType && matchesQuery
+            }
+        }
+
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .testTag("repo_explorer_main_list"),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 150.dp),
+            verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)
         ) {
             // Header with Download ZIP, Refresh, Mulai Ulang Files, Global Search & Multi-Select
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Cloud File Manager",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.dark
-                    )
-                    ThinHighlightText("100% tanpa filter · Branch & Compare", color = palette.textMuted)
-                }
+            item(key = "explorer_header") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Cloud File Manager",
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.dark
+                        )
+                        ThinHighlightText("100% tanpa filter · Branch & Compare", color = palette.textMuted)
+                    }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    // Download Source ZIP left of Refresh
-                    if (selectedRepo != null) {
-                        IconButton(
-                            onClick = {
-                                if (!isDownloadingZip) {
-                                    isDownloadingZip = true
-                                    toastController.showInfo("Mengunduh Source ZIP (${selectedBranch})...", isLoading = true)
-                                    appViewModel.downloadExplorerSourceZip(
-                                        onError = { msg ->
-                                            isDownloadingZip = false
-                                            toastController.showError(msg)
-                                        },
-                                        onSuccess = { rec ->
-                                            isDownloadingZip = false
-                                            toastController.showSuccess("Source ZIP tersimpan: ${rec.fileName}")
-                                        }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // Download Source ZIP left of Refresh
+                        if (selectedRepo != null) {
+                            IconButton(
+                                onClick = {
+                                    if (!isDownloadingZip) {
+                                        isDownloadingZip = true
+                                        toastController.showInfo("Mengunduh Source ZIP (${selectedBranch})...", isLoading = true)
+                                        appViewModel.downloadExplorerSourceZip(
+                                            onError = { msg ->
+                                                isDownloadingZip = false
+                                                toastController.showError(msg)
+                                            },
+                                            onSuccess = { rec ->
+                                                isDownloadingZip = false
+                                                toastController.showSuccess("Source ZIP tersimpan: ${rec.fileName}")
+                                            }
+                                        )
+                                    }
+                                },
+                                enabled = !isDownloadingZip,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("download_source_zip_btn")
+                            ) {
+                                if (isDownloadingZip) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.rose)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.DownloadForOffline,
+                                        contentDescription = "Unduh Source ZIP",
+                                        tint = palette.rose,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
+                            }
+                        }
+
+                        RefreshIconButton(
+                            isRefreshing = isLoading,
+                            contentDescription = "Refresh Repositori & Folder",
+                            onClick = {
+                                appViewModel.refreshExplorerRepos(resetPath = false) { err ->
+                                    if (err != null) toastController.showError(err)
+                                    else toastController.showSuccess("Daftar repositori & folder diperbarui")
+                                }
                             },
-                            enabled = !isDownloadingZip,
                             modifier = Modifier
                                 .size(36.dp)
-                                .testTag("download_source_zip_btn")
+                                .testTag("refresh_explorer_header_btn")
+                        )
+
+                        // Mulai Ulang Files (reset cache & reload active user workspace)
+                        IconButton(
+                            onClick = {
+                                toastController.showInfo("Memuat ulang workspace Files...", isLoading = true)
+                                appViewModel.resetExplorerWorkspace { err ->
+                                    if (err != null) toastController.showError(err)
+                                    else toastController.showSuccess("Files di-reset ke akun aktif!")
+                                }
+                            },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("reset_explorer_workspace_btn")
                         ) {
-                            if (isDownloadingZip) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.rose)
-                            } else {
+                            Icon(
+                                imageVector = Icons.Default.RestartAlt,
+                                contentDescription = "Mulai Ulang Files",
+                                tint = palette.dark,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        // Global Repo Code Search
+                        if (configState.enableGlobalRepoSearch && selectedRepo != null) {
+                            IconButton(
+                                onClick = { showGlobalSearchDialog = true },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("global_repo_search_btn")
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Default.DownloadForOffline,
-                                    contentDescription = "Unduh Source ZIP",
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = "Cari Kode di Repo",
                                     tint = palette.rose,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
-                    }
 
-                    RefreshIconButton(
-                        isRefreshing = isLoading,
-                        contentDescription = "Refresh Repositori & Folder",
-                        onClick = {
-                            appViewModel.refreshExplorerRepos(resetPath = false) { err ->
-                                if (err != null) toastController.showError(err)
-                                else toastController.showSuccess("Daftar repositori & folder diperbarui")
-                            }
-                        },
-                        modifier = Modifier
-                            .size(36.dp)
-                            .testTag("refresh_explorer_header_btn")
-                    )
-
-                    // Mulai Ulang Files (reset cache & reload active user workspace)
-                    IconButton(
-                        onClick = {
-                            toastController.showInfo("Memuat ulang workspace Files...", isLoading = true)
-                            appViewModel.resetExplorerWorkspace { err ->
-                                if (err != null) toastController.showError(err)
-                                else toastController.showSuccess("Files di-reset ke akun aktif!")
-                            }
-                        },
-                        modifier = Modifier
-                            .size(36.dp)
-                            .testTag("reset_explorer_workspace_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.RestartAlt,
-                            contentDescription = "Mulai Ulang Files",
-                            tint = palette.dark,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    // Global Repo Code Search
-                    if (configState.enableGlobalRepoSearch && selectedRepo != null) {
                         IconButton(
-                            onClick = { showGlobalSearchDialog = true },
-                            modifier = Modifier
-                                .size(36.dp)
-                                .testTag("global_repo_search_btn")
+                            onClick = {
+                                isMultiSelectMode = !isMultiSelectMode
+                                selectedItemPaths.clear()
+                            },
+                            modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = "Cari Kode di Repo",
-                                tint = palette.rose,
+                                imageVector = if (isMultiSelectMode) Icons.Default.CheckCircle else Icons.Default.Checklist,
+                                contentDescription = "Multi Select",
+                                tint = if (isMultiSelectMode) palette.dark else palette.textMuted,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
                     }
-
-                    IconButton(
-                        onClick = {
-                            isMultiSelectMode = !isMultiSelectMode
-                            selectedItemPaths.clear()
-                        },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isMultiSelectMode) Icons.Default.CheckCircle else Icons.Default.Checklist,
-                            contentDescription = "Multi Select",
-                            tint = if (isMultiSelectMode) palette.dark else palette.textMuted,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // Searchable Repo Selector Dropdown
-            SearchableDropdownField(
-                title = "Pilih Repositori",
-                items = repos,
-                selectedItem = selectedRepo,
-                selectedDisplayText = selectedRepo?.fullName ?: "Pilih Repositori...",
-                itemLabel = { it.fullName },
-                itemSubtitle = { it.description ?: "Default branch: ${it.defaultBranch}" },
-                itemBadge = { if (it.isPrivate) "Private" else "Public" },
-                leadingIcon = Icons.Default.Folder,
-                searchPlaceholder = "🔍 Cari repositori...",
-                onSelect = { repo ->
-                    fileSearchQuery = ""
-                    appViewModel.selectExplorerRepo(repo)
-                },
-                modifier = Modifier.fillMaxWidth(),
-                testTagName = "explorer_repo_searchable_dropdown"
-            )
-
-            // Branch Switcher + Compare Branch + Vercel Deploy Row
-            if (selectedRepo != null) {
-                Spacer(modifier = Modifier.height(6.dp))
-                val branchNames = remember(branches, selectedBranch) {
-                    if (branches.isNotEmpty()) branches.map { it.name } else listOf(selectedBranch)
-                }
+            // Searchable Repo Selector Dropdown + Scan Ulang Repo button
+            item(key = "explorer_repo_selector") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     SearchableDropdownField(
-                        title = "Pilih Branch (${selectedRepo.name})",
-                        items = branchNames,
-                        selectedItem = selectedBranch,
-                        selectedDisplayText = "Branch: $selectedBranch",
-                        itemLabel = { it },
-                        itemBadge = { if (it == selectedRepo.defaultBranch) "default" else null },
-                        leadingIcon = Icons.Default.AltRoute,
-                        containerColor = palette.palePink.copy(alpha = 0.7f),
-                        searchPlaceholder = "🔍 Cari branch...",
-                        onSelect = { bName ->
-                            appViewModel.selectExplorerBranch(bName) { err ->
-                                if (err != null) toastController.showError(err)
-                                else toastController.showSuccess("Beralih ke branch $bName")
-                            }
+                        title = "Pilih Repositori",
+                        items = repos,
+                        selectedItem = selectedRepo,
+                        selectedDisplayText = selectedRepo?.fullName ?: "Pilih Repositori...",
+                        itemLabel = { it.fullName },
+                        itemSubtitle = { it.description ?: "Default branch: ${it.defaultBranch}" },
+                        itemBadge = { if (it.isPrivate) "Private" else "Public" },
+                        leadingIcon = Icons.Default.Folder,
+                        searchPlaceholder = "🔍 Cari repositori...",
+                        onSelect = { repo ->
+                            fileSearchQuery = ""
+                            appViewModel.selectExplorerRepo(repo)
                         },
                         modifier = Modifier.weight(1f),
-                        testTagName = "explorer_branch_switcher"
+                        testTagName = "explorer_repo_searchable_dropdown"
                     )
 
-                    if (configState.enableBranchCompare) {
-                        OutlinedButton(
-                            onClick = { showBranchCompareDialog = true },
-                            shape = RoundedCornerShape(10.dp),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier
-                                .height(34.dp)
-                                .testTag("branch_compare_btn")
-                        ) {
-                            Icon(Icons.Default.CompareArrows, contentDescription = null, tint = palette.rose, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Compare", fontSize = 11.sp, color = palette.dark, maxLines = 1, softWrap = false)
-                        }
-                    }
-
-                    if (configState.enableVercelWebhook) {
-                        val hasHook = repoWebhooks.any { it.repoFullName == selectedRepo.fullName }
-                        OutlinedButton(
-                            onClick = { showVercelDeployDialog = true },
-                            shape = RoundedCornerShape(10.dp),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, if (hasHook) palette.accent else palette.border),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (hasHook) palette.dark else palette.cardBg,
-                                contentColor = if (hasHook) palette.cream else palette.dark
-                            ),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier
-                                .height(34.dp)
-                                .testTag("vercel_deploy_explorer_btn")
-                        ) {
-                            Icon(
-                                Icons.Default.RocketLaunch,
-                                contentDescription = null,
-                                tint = if (hasHook) palette.accent else palette.rose,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Vercel", fontSize = 11.sp, maxLines = 1, softWrap = false)
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Breadcrumbs Bar with Per-Folder Manual Refresh Button
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = palette.cardBg,
-                border = androidx.compose.foundation.BorderStroke(0.5.dp, palette.border),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Home,
-                        contentDescription = "Root",
-                        tint = palette.dark,
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clickable { appViewModel.openExplorerPath("") }
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(text = "/", color = palette.rose, fontWeight = FontWeight.Bold)
-                    Spacer(modifier = Modifier.width(6.dp))
-
-                    val pathSegments = currentPath.split("/").filter { it.isNotBlank() }
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (pathSegments.isEmpty()) {
-                            ThinHighlightText("(root folder)", color = palette.textMuted)
-                        } else {
-                            pathSegments.forEachIndexed { index, seg ->
-                                val segPath = pathSegments.take(index + 1).joinToString("/")
-                                Text(
-                                    text = seg,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.dark,
-                                    modifier = Modifier.clickable { appViewModel.openExplorerPath(segPath) }
-                                )
-                                if (index < pathSegments.size - 1) {
-                                    Text(text = " / ", fontSize = 12.sp, color = palette.rose)
-                                }
-                            }
-                        }
-                    }
-
-                    if (currentPath.isNotBlank()) {
-                        IconButton(
-                            onClick = {
-                                val parent = currentPath.substringBeforeLast('/', "")
-                                appViewModel.openExplorerPath(parent)
-                            },
-                            modifier = Modifier.size(30.dp)
-                        ) {
-                            Icon(Icons.Default.ArrowUpward, contentDescription = "Naik Folder", tint = palette.dark, modifier = Modifier.size(16.dp))
-                        }
-                    }
-
-                    RefreshIconButton(
-                        isRefreshing = isLoading,
-                        contentDescription = "Refresh Folder Aktif",
-                        iconSize = 16.dp,
+                    OutlinedIconButton(
                         onClick = {
-                            appViewModel.refreshCurrentExplorerFolder { err ->
-                                if (err != null) toastController.showError(err)
-                                else toastController.showSuccess("Isi folder diperbarui")
+                            isScanningRepos = true
+                            appViewModel.rescanAllRepositories { err ->
+                                isScanningRepos = false
+                                if (err == null) toastController.showSuccess("Daftar repo berhasil dipindai ulang!")
+                                else toastController.showError(err)
                             }
                         },
+                        enabled = !isScanningRepos,
+                        shape = RoundedCornerShape(tokens.smallCornerRadius),
                         modifier = Modifier
-                            .size(32.dp)
-                            .testTag("refresh_active_folder_btn")
-                    )
+                            .size(44.dp)
+                            .testTag("explorer_rescan_repos_btn")
+                    ) {
+                        if (isScanningRepos) {
+                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.ManageSearch, contentDescription = "Scan Ulang Repo", tint = palette.rose)
+                        }
+                    }
                 }
             }
 
-            // Multi-select batch actions bar
-            if (isMultiSelectMode && selectedItemPaths.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(8.dp))
+            // Branch Switcher + Compare Branch + Vercel Deploy Row
+            if (selectedRepo != null) {
+                item(key = "explorer_branch_row") {
+                    val branchNames = remember(branches, selectedBranch) {
+                        if (branches.isNotEmpty()) branches.map { it.name } else listOf(selectedBranch)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SearchableDropdownField(
+                            title = "Pilih Branch (${selectedRepo.name})",
+                            items = branchNames,
+                            selectedItem = selectedBranch,
+                            selectedDisplayText = "Branch: $selectedBranch",
+                            itemLabel = { it },
+                            itemBadge = { if (it == selectedRepo.defaultBranch) "default" else null },
+                            leadingIcon = Icons.Default.AltRoute,
+                            containerColor = palette.palePink.copy(alpha = 0.7f),
+                            searchPlaceholder = "🔍 Cari branch...",
+                            onSelect = { bName ->
+                                appViewModel.selectExplorerBranch(bName) { err ->
+                                    if (err != null) toastController.showError(err)
+                                    else toastController.showSuccess("Beralih ke branch $bName")
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            testTagName = "explorer_branch_switcher"
+                        )
+
+                        if (configState.enableBranchCompare) {
+                            OutlinedButton(
+                                onClick = { showBranchCompareDialog = true },
+                                shape = RoundedCornerShape(10.dp),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .testTag("branch_compare_btn")
+                            ) {
+                                Icon(Icons.Default.CompareArrows, contentDescription = null, tint = palette.rose, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Compare", fontSize = 11.sp, color = palette.dark, maxLines = 1, softWrap = false)
+                            }
+                        }
+
+                        if (configState.enableVercelWebhook) {
+                            val hasHook = repoWebhooks.any { it.repoFullName == selectedRepo.fullName }
+                            OutlinedButton(
+                                onClick = { showVercelDeployDialog = true },
+                                shape = RoundedCornerShape(10.dp),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, if (hasHook) palette.accent else palette.border),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (hasHook) palette.dark else palette.cardBg,
+                                    contentColor = if (hasHook) palette.cream else palette.dark
+                                ),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .testTag("vercel_deploy_explorer_btn")
+                            ) {
+                                Icon(
+                                    Icons.Default.RocketLaunch,
+                                    contentDescription = null,
+                                    tint = if (hasHook) palette.accent else palette.rose,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Vercel", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Breadcrumbs Bar with Per-Folder Manual Refresh Button
+            item(key = "explorer_breadcrumbs") {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
+                    color = palette.cardBg,
+                    border = androidx.compose.foundation.BorderStroke(0.5.dp, palette.border),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "${selectedItemPaths.size} item terpilih",
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
+                        Icon(
+                            imageVector = Icons.Default.Home,
+                            contentDescription = "Root",
+                            tint = palette.dark,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clickable { appViewModel.openExplorerPath("") }
                         )
-                        Button(
-                            onClick = { showBatchDeleteConfirm = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            shape = RoundedCornerShape(8.dp)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = "/", color = palette.rose, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.width(6.dp))
+
+                        val pathSegments = currentPath.split("/").filter { it.isNotBlank() }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Hapus Semua", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                            if (pathSegments.isEmpty()) {
+                                ThinHighlightText("(root folder)", color = palette.textMuted)
+                            } else {
+                                pathSegments.forEachIndexed { index, seg ->
+                                    val segPath = pathSegments.take(index + 1).joinToString("/")
+                                    Text(
+                                        text = seg,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.dark,
+                                        modifier = Modifier.clickable { appViewModel.openExplorerPath(segPath) }
+                                    )
+                                    if (index < pathSegments.size - 1) {
+                                        Text(text = " / ", fontSize = 12.sp, color = palette.rose)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (currentPath.isNotBlank()) {
+                            IconButton(
+                                onClick = {
+                                    val parent = currentPath.substringBeforeLast('/', "")
+                                    appViewModel.openExplorerPath(parent)
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Default.ArrowUpward, contentDescription = "Naik Folder", tint = palette.dark, modifier = Modifier.size(16.dp))
+                            }
+                        }
+
+                        RefreshIconButton(
+                            isRefreshing = isLoading,
+                            contentDescription = "Refresh Folder Aktif",
+                            iconSize = 16.dp,
+                            onClick = {
+                                appViewModel.refreshCurrentExplorerFolder { err ->
+                                    if (err != null) toastController.showError(err)
+                                    else toastController.showSuccess("Isi folder diperbarui")
+                                }
+                            },
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("refresh_active_folder_btn")
+                        )
+                    }
+                }
+            }
+
+            // Multi-select batch actions bar
+            if (isMultiSelectMode && selectedItemPaths.isNotEmpty()) {
+                item(key = "explorer_multi_select") {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "${selectedItemPaths.size} item terpilih",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Button(
+                                onClick = { showBatchDeleteConfirm = true },
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Hapus Semua", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
             // Search & Category Chips for Files/Folders
-            ListSearchAndFilterBar(
-                searchQuery = fileSearchQuery,
-                onSearchQueryChange = { fileSearchQuery = it },
-                searchPlaceholder = "🔍 Cari file atau folder di direktori ini...",
-                filterOptions = listOf(
-                    "ALL" to "Semua (${contents.size})",
-                    "DIR" to "Folder",
-                    "FILE" to "Berkas",
-                    "CODE" to "Kode & Config"
-                ),
-                selectedFilterKey = fileTypeFilter,
-                onSelectFilterKey = { fileTypeFilter = it },
-                searchTestTag = "explorer_file_search_input"
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            val filteredContents = remember(contents, fileSearchQuery, fileTypeFilter) {
-                val q = fileSearchQuery.trim()
-                val codeExts = setOf("kt", "java", "ts", "tsx", "js", "jsx", "py", "json", "yml", "yaml", "xml", "gradle", "kts", "md", "html", "css", "sh")
-                contents.filter { item ->
-                    val isDir = item.type == "dir"
-                    val ext = item.name.substringAfterLast('.', "").lowercase()
-                    val matchesType = when (fileTypeFilter) {
-                        "DIR" -> isDir
-                        "FILE" -> !isDir
-                        "CODE" -> !isDir && (codeExts.contains(ext) || item.name.startsWith("."))
-                        else -> true
-                    }
-                    val matchesQuery = q.isEmpty() || item.name.contains(q, ignoreCase = true) || item.path.contains(q, ignoreCase = true)
-                    matchesType && matchesQuery
-                }
+            item(key = "explorer_search_filter") {
+                ListSearchAndFilterBar(
+                    searchQuery = fileSearchQuery,
+                    onSearchQueryChange = { fileSearchQuery = it },
+                    searchPlaceholder = "🔍 Cari file atau folder di direktori ini...",
+                    filterOptions = listOf(
+                        "ALL" to "Semua (${contents.size})",
+                        "DIR" to "Folder",
+                        "FILE" to "Berkas",
+                        "CODE" to "Kode & Config"
+                    ),
+                    selectedFilterKey = fileTypeFilter,
+                    onSelectFilterKey = { fileTypeFilter = it },
+                    searchTestTag = "explorer_file_search_input"
+                )
             }
 
-            // File & Folder List
+            // File & Folder List (flowing natively inside unified LazyColumn)
             if (isLoading && contents.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(color = palette.dark)
+                item(key = "explorer_loading") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = palette.dark)
+                    }
                 }
             } else if (filteredContents.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            imageVector = Icons.Default.FolderOpen,
-                            contentDescription = null,
-                            tint = palette.rose,
-                            modifier = Modifier.size(48.dp)
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = if (contents.isEmpty()) "Folder ini kosong." else "Tidak ada item yang cocok dengan pencarian.",
-                            fontWeight = FontWeight.Medium,
-                            color = palette.dark
-                        )
-                        ThinHighlightText(
-                            text = if (contents.isEmpty()) "Gunakan tombol New File / Folder di bawah." else "Coba ubah kata kunci atau filter kategori.",
-                            color = palette.textMuted
-                        )
+                item(key = "explorer_empty") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 40.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = palette.rose,
+                                modifier = Modifier.size(48.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = if (contents.isEmpty()) "Folder ini kosong." else "Tidak ada item yang cocok dengan pencarian.",
+                                fontWeight = FontWeight.Medium,
+                                color = palette.dark
+                            )
+                            ThinHighlightText(
+                                text = if (contents.isEmpty()) "Gunakan tombol New File / Folder di bawah." else "Coba ubah kata kunci atau filter kategori.",
+                                color = palette.textMuted
+                            )
+                        }
                     }
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)
-                ) {
-                    items(filteredContents, key = { it.path }) { item ->
+                items(filteredContents, key = { it.path }) { item ->
                         val isDir = item.type == "dir"
                         val isSelected = selectedItemPaths.contains(item.path)
 
@@ -757,11 +790,12 @@ fun RepoExplorerScreen(
                                 }
                             }
                         }
-                    }
                 }
             }
 
-            AttributionFooter()
+            item(key = "explorer_footer") {
+                AttributionFooter()
+            }
         }
     }
 

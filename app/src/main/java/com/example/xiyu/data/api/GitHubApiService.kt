@@ -38,6 +38,13 @@ interface GitHubApiService {
         @Body request: CreateRepoRequest
     ): GitHubRepoResponse
 
+    @GET("repos/{owner}/{repo}")
+    suspend fun getRepository(
+        @Header("Authorization") auth: String,
+        @Path("owner") owner: String,
+        @Path("repo") repo: String
+    ): Response<GitHubRepoResponse>
+
     @DELETE("repos/{owner}/{repo}")
     suspend fun deleteRepository(
         @Header("Authorization") auth: String,
@@ -107,6 +114,14 @@ interface GitHubApiService {
         @Path("tree_sha") treeSha: String,
         @Query("recursive") recursive: Int = 1
     ): GitTreeResponse
+
+    @GET("repos/{owner}/{repo}/git/blobs/{file_sha}")
+    suspend fun getBlob(
+        @Header("Authorization") auth: String,
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Path("file_sha") fileSha: String
+    ): Response<BlobRequest>
 
     @POST("repos/{owner}/{repo}/git/blobs")
     suspend fun createBlob(
@@ -234,6 +249,48 @@ interface GitHubApiService {
         @Path("repo") repo: String,
         @Path("artifact_id") artifactId: Long
     ): Response<ResponseBody>
+
+    @POST("repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches")
+    suspend fun triggerWorkflowDispatch(
+        @Header("Authorization") auth: String,
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Path("workflow_id") workflowId: String,
+        @Body request: WorkflowDispatchRequest
+    ): Response<Unit>
+
+    // GitHub Actions Repository Secrets API
+    @GET("repos/{owner}/{repo}/actions/secrets/public-key")
+    suspend fun getRepoSecretsPublicKey(
+        @Header("Authorization") auth: String,
+        @Path("owner") owner: String,
+        @Path("repo") repo: String
+    ): Response<RepoPublicKeyResponse>
+
+    @GET("repos/{owner}/{repo}/actions/secrets")
+    suspend fun getRepoSecrets(
+        @Header("Authorization") auth: String,
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Query("per_page") perPage: Int = 100
+    ): Response<RepoSecretsListResponse>
+
+    @PUT("repos/{owner}/{repo}/actions/secrets/{secret_name}")
+    suspend fun upsertRepoSecret(
+        @Header("Authorization") auth: String,
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Path("secret_name") secretName: String,
+        @Body request: UpsertSecretRequest
+    ): Response<Unit>
+
+    @DELETE("repos/{owner}/{repo}/actions/secrets/{secret_name}")
+    suspend fun deleteRepoSecret(
+        @Header("Authorization") auth: String,
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Path("secret_name") secretName: String
+    ): Response<Unit>
 
     // Source ZIP, Branch Compare/Merge/Delete, Default Branch & Code Search
     @Streaming

@@ -26,6 +26,8 @@ class UploadWorker(
 
     companion object {
         const val KEY_BATCH_ID = "batch_id"
+        const val KEY_PART_INDEX = "part_index"
+        const val KEY_PART_TOTAL = "part_total"
         const val KEY_STAGE = "stage"
         const val KEY_PROGRESS = "progress"
         const val KEY_COMMIT_SHA = "commit_sha"
@@ -39,6 +41,9 @@ class UploadWorker(
     override suspend fun doWork(): Result {
         val batchId = inputData.getString(KEY_BATCH_ID)
             ?: return Result.failure(workDataOf(KEY_ERROR to "Missing batch ID"))
+        val partIndex = inputData.getInt(KEY_PART_INDEX, 1)
+        val partTotal = inputData.getInt(KEY_PART_TOTAL, 1)
+        val partPrefix = if (partTotal > 1) "[Bagian $partIndex/$partTotal] " else ""
 
         val dbHelper = AppDatabaseHelper.getInstance(applicationContext)
         val repository = GitHubRepository(applicationContext)
@@ -52,7 +57,7 @@ class UploadWorker(
 
         try {
             wakeLock.acquire(15 * 60 * 1000L) // max 15 minutes safeguard
-            setForeground(createForegroundInfo("Mempersiapkan antrean upload...", 0))
+            setForeground(createForegroundInfo("${partPrefix}Mempersiapkan antrean upload...", 0))
         } catch (_: Exception) {
             // Foreground notification may fail if POST_NOTIFICATIONS denied on API 33+, continue work
         }
@@ -80,9 +85,9 @@ class UploadWorker(
                 } else {
                     val pct = ((index + 1) * 80) / total
                     val stage = if (usePacer) {
-                        "Upload terukur (${index + 1}/$total): ${item.filePath}"
+                        "${partPrefix}Upload terukur (${index + 1}/$total): ${item.filePath}"
                     } else {
-                        "Upload (${index + 1}/$total): ${item.filePath}"
+                        "${partPrefix}Upload (${index + 1}/$total): ${item.filePath}"
                     }
                     setProgress(workDataOf(KEY_STAGE to stage, KEY_PROGRESS to pct))
                     try {
@@ -105,7 +110,7 @@ class UploadWorker(
                         NotificationHelper.notifyError(
                             applicationContext,
                             title = "Upload Dijeda (Akan Dicoba Ulang)",
-                            message = "Gagal pada ${item.filePath}: ${blobRes.exceptionOrNull()?.localizedMessage ?: "Jaringan"}",
+                            message = "${partPrefix}Gagal pada ${item.filePath}: ${blobRes.exceptionOrNull()?.localizedMessage ?: "Jaringan"}",
                             targetRoute = "debug_panel"
                         )
                         return Result.retry()
@@ -123,9 +128,9 @@ class UploadWorker(
                 }
             }
 
-            setProgress(workDataOf(KEY_STAGE to "Membangun Git Tree & Commit tunggal...", KEY_PROGRESS to 92))
+            setProgress(workDataOf(KEY_STAGE to "${partPrefix}Membangun Git Tree & Commit tunggal...", KEY_PROGRESS to 92))
             try {
-                setForeground(createForegroundInfo("Membangun Git Tree & Commit tunggal...", 92))
+                setForeground(createForegroundInfo("${partPrefix}Membangun Git Tree & Commit tunggal...", 92))
             } catch (_: Exception) {}
 
             val commitRes = repository.commitTreeAndPush(owner, repo, branch, commitMessage, treeItems)
@@ -149,10 +154,10 @@ class UploadWorker(
                 } catch (_: Exception) {}
             }
 
-            setProgress(workDataOf(KEY_STAGE to "Push selesai!", KEY_PROGRESS to 100))
+            setProgress(workDataOf(KEY_STAGE to "${partPrefix}Push selesai!", KEY_PROGRESS to 100))
             NotificationHelper.notifyActivity(
                 applicationContext,
-                title = "Push Berhasil ke $owner/$repo",
+                title = "${partPrefix}Push Berhasil ke $owner/$repo",
                 message = "${res.fileCount} berkas ter-commit ke branch $branch.",
                 targetRoute = "repo_explorer"
             )

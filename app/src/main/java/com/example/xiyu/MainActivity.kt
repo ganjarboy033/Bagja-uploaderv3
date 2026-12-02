@@ -167,6 +167,10 @@ class MainActivity : ComponentActivity() {
                                     )
                                     Screen.CiCdMonitor -> CiCdMonitorScreen(
                                         appViewModel = appViewModel,
+                                        onNavigateToSecrets = { repo ->
+                                            appViewModel.syncSelectedRepoToWorkflows(repo, tabIndex = 3)
+                                            currentScreen = Screen.WorkflowRelease
+                                        },
                                         modifier = Modifier.padding(innerPadding)
                                     )
                                     Screen.Upload -> UploadScreen(

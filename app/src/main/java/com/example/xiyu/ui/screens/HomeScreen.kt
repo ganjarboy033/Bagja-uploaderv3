@@ -47,7 +47,7 @@ fun HomeScreen(
             .fillMaxSize()
             .background(if (tokens.isGlass) androidx.compose.ui.graphics.Color.Transparent else palette.cream)
             .verticalScroll(scrollState)
-            .padding(bottom = 32.dp)
+            .padding(bottom = 48.dp)
             .testTag("home_screen")
     ) {
         // Hero Section

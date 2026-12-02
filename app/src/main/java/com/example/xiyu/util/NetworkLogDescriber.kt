@@ -28,6 +28,13 @@ object NetworkLogDescriber {
                 "DELETE" -> "Menghapus berkas dari repositori"
                 else -> "Membaca daftar direktori atau isi berkas repositori"
             }
+            path.contains("/actions/secrets/public-key") -> "Mengambil kunci publik enkripsi SealedBox repositori"
+            path.contains("/actions/secrets") -> when (m) {
+                "PUT" -> "Menyimpan atau memperbarui secret terenkripsi GitHub Actions"
+                "DELETE" -> "Menghapus secret GitHub Actions dari repositori"
+                else -> "Mengambil daftar nama secret GitHub Actions"
+            }
+            path.contains("/actions/workflows") && path.contains("/dispatches") -> "Memicu eksekusi manual workflow GitHub Actions (workflow_dispatch)"
             path.contains("/actions/runs") && path.contains("/jobs") -> "Mengambil daftar job dan tahapan step workflow"
             path.contains("/actions/runs") && path.contains("/artifacts") -> "Mengambil daftar artifak build CI/CD (APK/ZIP)"
             path.contains("/actions/runs") && path.contains("/logs") -> "Mengunduh arsip log build workflow Actions"

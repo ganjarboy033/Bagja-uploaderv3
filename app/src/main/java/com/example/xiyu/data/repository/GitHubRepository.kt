@@ -9,7 +9,9 @@ import com.example.xiyu.data.database.AppDatabaseHelper
 import com.example.xiyu.data.database.CommitRecord
 import com.example.xiyu.data.model.*
 import com.example.xiyu.util.NotificationHelper
+import com.example.xiyu.util.SealedBoxCrypto
 import com.google.gson.Gson
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -56,6 +58,9 @@ class GitHubRepository(private val context: Context) {
 
     private val _authRevision = MutableStateFlow(0)
     val authRevision: StateFlow<Int> = _authRevision.asStateFlow()
+
+    private val demoSecretsByRepo = ConcurrentHashMap<String, MutableList<RepoSecretItem>>()
+    private val demoCreatedRepos = mutableListOf<GitHubRepo>()
 
     init {
         val savedToken = prefs.getString("github_token", null)
@@ -289,8 +294,7 @@ class GitHubRepository(private val context: Context) {
         val currentToken = _token.value
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
             dbHelper.addInMemoryLog("GET", "/user/repos (demo)", 200, 12, "Loaded 3 demo repositories")
-            return@withContext Result.success(
-                listOf(
+            val baseDemo = listOf(
                     GitHubRepo(
                         id = 101,
                         name = "kruzen-cloud-core",
@@ -319,7 +323,7 @@ class GitHubRepository(private val context: Context) {
                         description = "Demo workspace repository by KruzenLab"
                     )
                 )
-            )
+            return@withContext Result.success(demoCreatedRepos + baseDemo)
         }
 
         try {
@@ -361,6 +365,8 @@ class GitHubRepository(private val context: Context) {
                 htmlUrl = "https://github.com/$owner/$normalized",
                 description = description
             )
+            demoCreatedRepos.removeAll { it.fullName.equals(demoRepo.fullName, ignoreCase = true) }
+            demoCreatedRepos.add(0, demoRepo)
             dbHelper.addInMemoryLog("POST", "/user/repos (demo)", 201, 20, "Created demo repo: $normalized")
             return@withContext Result.success(demoRepo)
         }
@@ -469,7 +475,33 @@ class GitHubRepository(private val context: Context) {
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
             val dummyContent = when {
                 path.endsWith(".json") -> "{\n  \"name\": \"kruzenlab-uploader\",\n  \"version\": \"2.0.0\",\n  \"author\": \"DEV BAGJA\"\n}"
-                path.endsWith(".yml") || path.endsWith(".yaml") -> "name: Build APK\non:\n  push:\n    branches: [ main ]\njobs:\n  build:\n    runs-on: ubuntu-latest"
+                path.endsWith(".yml") || path.endsWith(".yaml") -> """
+name: Android CI Build & Log Monitor
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Debug APK & Capture Gradle Logs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+      - name: Build Debug APK (with gradle-build.log)
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee gradle-build.log
+                """.trimIndent()
                 path.endsWith(".kt") -> "package com.kruzenlab\n\nclass MainActivity {\n    fun greet() = \"Hello kruzenlab-uploader\"\n}"
                 else -> "# KruzenLab Cloud Project\n\nFile: $path\nDeveloped by DEV BAGJA / KruzenLab ⚡"
             }
@@ -1080,6 +1112,70 @@ class GitHubRepository(private val context: Context) {
             val authHeader = "Bearer $currentToken"
             val resp = api.rerunWorkflow(authHeader, owner, repo, runId)
             Result.success(resp.isSuccessful)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun triggerWorkflowDispatch(
+        owner: String,
+        repo: String,
+        workflowIdOrFileName: String,
+        ref: String
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        val currentToken = _token.value
+        val cleanWorkflowId = workflowIdOrFileName.trim().substringAfterLast('/')
+        val cleanRef = ref.trim().ifBlank { "main" }
+
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            dbHelper.addInMemoryLog(
+                "POST",
+                "/repos/$owner/$repo/actions/workflows/$cleanWorkflowId/dispatches (demo)",
+                204,
+                25,
+                "Triggered workflow_dispatch on $cleanRef"
+            )
+            NotificationHelper.notifyActivity(
+                context,
+                title = "Workflow Dijalankan",
+                message = "$cleanWorkflowId dipicu pada branch $cleanRef (Demo).",
+                targetRoute = "cicd_monitor"
+            )
+            return@withContext Result.success(true)
+        }
+
+        try {
+            val authHeader = "Bearer $currentToken"
+            // GitHub may take ~1s to register a brand-new workflow file immediately after commit
+            var lastCode = 0
+            var lastErr = ""
+            for (attempt in 0 until 3) {
+                if (attempt > 0) kotlinx.coroutines.delay(1300L)
+                val resp = api.triggerWorkflowDispatch(
+                    auth = authHeader,
+                    owner = owner,
+                    repo = repo,
+                    workflowId = cleanWorkflowId,
+                    request = WorkflowDispatchRequest(ref = cleanRef)
+                )
+                if (resp.isSuccessful) {
+                    NotificationHelper.notifyActivity(
+                        context,
+                        title = "Workflow Dijalankan",
+                        message = "$cleanWorkflowId berhasil dipicu pada branch $cleanRef.",
+                        targetRoute = "cicd_monitor"
+                    )
+                    return@withContext Result.success(true)
+                }
+                lastCode = resp.code()
+                lastErr = runCatching { resp.errorBody()?.string().orEmpty() }.getOrDefault("")
+                if (lastCode != 404 && lastCode != 422) {
+                    break
+                }
+            }
+            Result.failure(
+                Exception("Gagal memicu workflow_dispatch (HTTP $lastCode)${if (lastErr.isNotBlank()) ": $lastErr" else ""}")
+            )
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1861,5 +1957,574 @@ class GitHubRepository(private val context: Context) {
             onProgress("Selesai!", 100)
         }
         commitRes
+    }
+
+    // ==================== GitHub Actions Secrets CRUD (SealedBox Encrypted) ====================
+
+    suspend fun getRepoSecrets(owner: String, repo: String): Result<List<RepoSecretItem>> = withContext(Dispatchers.IO) {
+        val currentToken = _token.value
+        val key = "$owner/$repo"
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            val existing = demoSecretsByRepo.getOrPut(key) {
+                mutableListOf(
+                    RepoSecretItem("ANDROID_KEYSTORE_BASE64", "2026-11-18T10:00:00Z", "2026-11-20T09:15:00Z"),
+                    RepoSecretItem("KEYSTORE_PASSWORD", "2026-11-18T10:02:00Z", "2026-11-20T09:15:00Z")
+                )
+            }
+            return@withContext Result.success(existing.toList())
+        }
+        try {
+            val resp = api.getRepoSecrets("Bearer $currentToken", owner, repo)
+            if (resp.isSuccessful && resp.body() != null) {
+                Result.success(resp.body()!!.secrets)
+            } else {
+                Result.failure(Exception("Gagal memuat secrets (HTTP ${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun upsertRepoSecret(
+        owner: String,
+        repo: String,
+        secretName: String,
+        secretValue: String
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        val cleanName = secretName.trim().uppercase().replace("[^A-Z0-9_]".toRegex(), "_")
+        if (cleanName.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Nama secret tidak boleh kosong"))
+        }
+        if (secretValue.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Nilai secret tidak boleh kosong"))
+        }
+        val currentToken = _token.value
+        val repoKey = "$owner/$repo"
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            val list = demoSecretsByRepo.getOrPut(repoKey) { mutableListOf() }
+            list.removeAll { it.name.equals(cleanName, ignoreCase = true) }
+            list.add(0, RepoSecretItem(cleanName, "Baru saja", "Baru saja"))
+            dbHelper.addInMemoryLog("PUT", "/repos/$repoKey/actions/secrets/$cleanName (demo)", 204, 25, "Saved SealedBox secret $cleanName")
+            return@withContext Result.success(true)
+        }
+        try {
+            val authHeader = "Bearer $currentToken"
+            val pubKeyResp = api.getRepoSecretsPublicKey(authHeader, owner, repo)
+            if (!pubKeyResp.isSuccessful || pubKeyResp.body() == null) {
+                return@withContext Result.failure(Exception("Gagal mengambil public key repo (HTTP ${pubKeyResp.code()})"))
+            }
+            val pubKey = pubKeyResp.body()!!
+            val encryptedBase64 = SealedBoxCrypto.sealBase64(secretValue, pubKey.key)
+            val upsertResp = api.upsertRepoSecret(
+                auth = authHeader,
+                owner = owner,
+                repo = repo,
+                secretName = cleanName,
+                request = UpsertSecretRequest(
+                    encryptedValue = encryptedBase64,
+                    keyId = pubKey.keyId
+                )
+            )
+            if (upsertResp.isSuccessful) {
+                NotificationHelper.notifyActivity(
+                    context,
+                    title = "Secret Disimpan",
+                    message = "$cleanName berhasil dienkripsi (SealedBox) ke $repoKey.",
+                    targetRoute = "workflow_release"
+                )
+                Result.success(true)
+            } else {
+                Result.failure(Exception("Gagal menyimpan secret (HTTP ${upsertResp.code()})"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteRepoSecret(
+        owner: String,
+        repo: String,
+        secretName: String
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        val currentToken = _token.value
+        val repoKey = "$owner/$repo"
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            demoSecretsByRepo[repoKey]?.removeAll { it.name.equals(secretName, ignoreCase = true) }
+            dbHelper.addInMemoryLog("DELETE", "/repos/$repoKey/actions/secrets/$secretName (demo)", 204, 15, "Deleted secret $secretName")
+            return@withContext Result.success(true)
+        }
+        try {
+            val resp = api.deleteRepoSecret("Bearer $currentToken", owner, repo, secretName)
+            if (resp.isSuccessful) {
+                Result.success(true)
+            } else {
+                Result.failure(Exception("Gagal menghapus secret (HTTP ${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // ==================== Repo Duplication & Upstream Sync ====================
+
+    suspend fun getRepositoryPublicInfo(owner: String, repo: String): Result<GitHubRepo> = withContext(Dispatchers.IO) {
+        val cleanOwner = owner.trim()
+        val cleanRepo = repo.trim()
+        val currentToken = _token.value
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            return@withContext Result.success(
+                GitHubRepo(
+                    id = System.currentTimeMillis(),
+                    name = cleanRepo,
+                    fullName = "$cleanOwner/$cleanRepo",
+                    isPrivate = false,
+                    defaultBranch = "main",
+                    htmlUrl = "https://github.com/$cleanOwner/$cleanRepo",
+                    description = "Source repository $cleanOwner/$cleanRepo"
+                )
+            )
+        }
+        try {
+            val resp = api.getRepository("Bearer $currentToken", cleanOwner, cleanRepo)
+            if (resp.isSuccessful && resp.body() != null) {
+                val r = resp.body()!!
+                Result.success(
+                    GitHubRepo(
+                        id = r.id,
+                        name = r.name,
+                        fullName = r.fullName,
+                        isPrivate = r.private,
+                        defaultBranch = r.defaultBranch ?: "main",
+                        htmlUrl = r.htmlUrl ?: "https://github.com/${r.fullName}",
+                        description = r.description
+                    )
+                )
+            } else {
+                Result.failure(Exception("Repositori $cleanOwner/$cleanRepo tidak ditemukan (HTTP ${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun checkRepoNameAvailable(owner: String, candidateName: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        val cleanName = candidateName.trim().replace("\\s+".toRegex(), "-")
+        if (cleanName.isBlank()) return@withContext Result.success(false)
+        val currentToken = _token.value
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            val existing = getRepositories().getOrDefault(emptyList())
+            val taken = existing.any { it.name.equals(cleanName, ignoreCase = true) }
+            return@withContext Result.success(!taken)
+        }
+        try {
+            val resp = api.getRepository("Bearer $currentToken", owner, cleanName)
+            when (resp.code()) {
+                404 -> Result.success(true)
+                in 200..299 -> Result.success(false)
+                else -> Result.failure(Exception("HTTP ${resp.code()} saat memeriksa ketersediaan nama"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun suggestAvailableCopyName(
+        targetOwner: String,
+        sourceRepoName: String,
+        preferredSuffix: String = "-copy"
+    ): String = withContext(Dispatchers.IO) {
+        val base = sourceRepoName.trim().replace("\\s+".toRegex(), "-")
+        val firstTry = "$base$preferredSuffix"
+        if (checkRepoNameAvailable(targetOwner, firstTry).getOrDefault(false)) {
+            return@withContext firstTry
+        }
+        for (idx in 2..15) {
+            val candidate = "$firstTry-$idx"
+            if (checkRepoNameAvailable(targetOwner, candidate).getOrDefault(false)) {
+                return@withContext candidate
+            }
+        }
+        "$firstTry-${(100..999).random()}"
+    }
+
+    suspend fun duplicateRepository(
+        options: DuplicateRepoOptions,
+        onProgress: (String) -> Unit = {}
+    ): Result<GitHubRepo> = withContext(Dispatchers.IO) {
+        val currentToken = _token.value
+        val srcOwner = options.sourceOwner.trim()
+        val srcRepo = options.sourceRepo.trim()
+        val destOwner = _currentUser.value?.login ?: srcOwner
+        val normalizedNewName = options.newRepoName.trim().replace("\\s+".toRegex(), "-")
+
+        if (srcOwner.isBlank() || srcRepo.isBlank() || normalizedNewName.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Data repositori sumber dan nama baru harus lengkap"))
+        }
+
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            onProgress("Menyalin struktur tree & branch $srcOwner/$srcRepo...")
+            val finalName = if (checkRepoNameAvailable(destOwner, normalizedNewName).getOrDefault(true)) {
+                normalizedNewName
+            } else {
+                suggestAvailableCopyName(destOwner, srcRepo, "-copy")
+            }
+            val created = createRepository(
+                name = finalName,
+                description = options.description?.ifBlank { null } ?: "Copy of $srcOwner/$srcRepo",
+                isPrivate = options.isPrivate
+            ).getOrThrow()
+            val branchStr = if (options.copyAllBranches) "main,dev,v2.0-release" else "main"
+            dbHelper.saveRepoUpstream(
+                RepoUpstreamEntity(
+                    repoFullName = created.fullName,
+                    upstreamFullName = "$srcOwner/$srcRepo",
+                    copiedBranches = branchStr,
+                    lastSyncedAt = System.currentTimeMillis()
+                )
+            )
+            dbHelper.addInMemoryLog("POST", "/repos/$srcOwner/$srcRepo/duplicate (demo)", 201, 45, "Duplicated to ${created.fullName}")
+            return@withContext Result.success(created)
+        }
+
+        try {
+            val authHeader = "Bearer $currentToken"
+            onProgress("Memvalidasi repositori sumber $srcOwner/$srcRepo...")
+            val srcInfo = getRepositoryPublicInfo(srcOwner, srcRepo).getOrElse { return@withContext Result.failure(it) }
+
+            onProgress("Memeriksa ketersediaan nama $destOwner/$normalizedNewName...")
+            val finalRepoName = if (checkRepoNameAvailable(destOwner, normalizedNewName).getOrDefault(true)) {
+                normalizedNewName
+            } else {
+                suggestAvailableCopyName(destOwner, normalizedNewName.removeSuffix("-copy"), "-copy")
+            }
+
+            onProgress("Membuat repositori tujuan $finalRepoName...")
+            val newRepo = createRepository(
+                name = finalRepoName,
+                description = options.description?.ifBlank { null } ?: "Mirror/Copy of $srcOwner/$srcRepo",
+                isPrivate = options.isPrivate
+            ).getOrElse { return@withContext Result.failure(it) }
+
+            val srcBranches = getBranches(srcOwner, srcRepo).getOrDefault(emptyList())
+            val branchesToCopy = if (options.copyAllBranches && srcBranches.isNotEmpty()) {
+                val def = srcInfo.defaultBranch
+                srcBranches.sortedByDescending { it.name == def }
+            } else {
+                val mainBranch = srcBranches.find { it.name == srcInfo.defaultBranch } ?: srcBranches.firstOrNull()
+                if (mainBranch != null) listOf(mainBranch) else emptyList()
+            }
+
+            // Cache copied sourceBlobSha -> targetBlobSha across branches
+            val blobShaCache = mutableMapOf<String, String>()
+            val copiedBranchNames = mutableListOf<String>()
+
+            for ((bIdx, branchObj) in branchesToCopy.withIndex()) {
+                val bName = branchObj.name
+                onProgress("Menyalin branch ${bIdx + 1}/${branchesToCopy.size}: $bName...")
+                val srcCommit = api.getCommit(authHeader, srcOwner, srcRepo, branchObj.commit.sha)
+                val srcTree = api.getGitTree(authHeader, srcOwner, srcRepo, srcCommit.tree.sha, recursive = 1)
+                val blobs = srcTree.tree.filter { it.type == "blob" }
+
+                val destTreeItems = mutableListOf<TreeItem>()
+                blobs.forEachIndexed { idx, node ->
+                    val cachedSha = blobShaCache[node.sha]
+                    val targetBlobSha = if (cachedSha != null) {
+                        cachedSha
+                    } else {
+                        if (idx % 10 == 0 || blobs.size <= 15) {
+                            onProgress("[$bName] Menyalin blob ${idx + 1}/${blobs.size}: ${node.path}")
+                        }
+                        val srcBlobResp = api.getBlob(authHeader, srcOwner, srcRepo, node.sha)
+                        if (!srcBlobResp.isSuccessful || srcBlobResp.body() == null) {
+                            throw Exception("Gagal membaca blob ${node.path} (HTTP ${srcBlobResp.code()})")
+                        }
+                        val srcBlobBody = srcBlobResp.body()!!
+                        val createdBlob = api.createBlob(
+                            auth = authHeader,
+                            owner = destOwner,
+                            repo = newRepo.name,
+                            request = BlobRequest(
+                                content = srcBlobBody.content.replace("\n", ""),
+                                encoding = srcBlobBody.encoding.ifBlank { "base64" }
+                            )
+                        )
+                        blobShaCache[node.sha] = createdBlob.sha
+                        createdBlob.sha
+                    }
+                    destTreeItems.add(TreeItem(path = node.path, mode = node.mode, type = "blob", sha = targetBlobSha))
+                }
+
+                val newTree = api.createTree(
+                    auth = authHeader,
+                    owner = destOwner,
+                    repo = newRepo.name,
+                    request = TreeRequest(tree = destTreeItems, baseTree = null)
+                )
+
+                val existingDestRef = runCatching { api.getBranchRef(authHeader, destOwner, newRepo.name, bName) }.getOrNull()
+                val parentSha = if (existingDestRef != null && existingDestRef.isSuccessful) {
+                    existingDestRef.body()?.`object`?.sha
+                } else null
+
+                val commit = api.createCommit(
+                    auth = authHeader,
+                    owner = destOwner,
+                    repo = newRepo.name,
+                    request = CommitRequest(
+                        message = "Duplicate branch '$bName' from $srcOwner/$srcRepo via kruzenlab-uploader",
+                        tree = newTree.sha,
+                        parents = if (parentSha != null) listOf(parentSha) else null
+                    )
+                )
+
+                if (parentSha != null) {
+                    api.updateRef(authHeader, destOwner, newRepo.name, bName, RefRequest(sha = commit.sha))
+                } else {
+                    api.createRef(authHeader, destOwner, newRepo.name, RefRequest(ref = "refs/heads/$bName", sha = commit.sha))
+                }
+                copiedBranchNames.add(bName)
+            }
+
+            if (srcInfo.defaultBranch.isNotBlank() && srcInfo.defaultBranch != newRepo.defaultBranch && copiedBranchNames.contains(srcInfo.defaultBranch)) {
+                setDefaultBranch(destOwner, newRepo.name, srcInfo.defaultBranch)
+            }
+
+            dbHelper.saveRepoUpstream(
+                RepoUpstreamEntity(
+                    repoFullName = newRepo.fullName,
+                    upstreamFullName = "$srcOwner/$srcRepo",
+                    copiedBranches = copiedBranchNames.joinToString(",").ifBlank { srcInfo.defaultBranch },
+                    lastSyncedAt = System.currentTimeMillis()
+                )
+            )
+            NotificationHelper.notifyActivity(
+                context,
+                title = "Repositori Berhasil Digandakan",
+                message = "$srcOwner/$srcRepo -> ${newRepo.fullName} (${copiedBranchNames.size} branch)",
+                targetRoute = "dashboard"
+            )
+            Result.success(newRepo)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun checkUpstreamDiff(
+        targetOwner: String,
+        targetRepo: String,
+        targetBranch: String,
+        upstreamOwner: String,
+        upstreamRepo: String,
+        upstreamBranch: String
+    ): Result<UpstreamDiffResult> = withContext(Dispatchers.IO) {
+        val currentToken = _token.value
+        val upstreamFull = "$upstreamOwner/$upstreamRepo"
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            return@withContext Result.success(
+                UpstreamDiffResult(
+                    upstreamFullName = upstreamFull,
+                    targetBranch = targetBranch,
+                    behindBy = 2,
+                    aheadBy = 0,
+                    status = "behind",
+                    summaryMessage = "Terdapat 2 perubahan file terbaru di upstream $upstreamFull ($upstreamBranch)."
+                )
+            )
+        }
+
+        try {
+            val authHeader = "Bearer $currentToken"
+            val upRef = api.getBranchRef(authHeader, upstreamOwner, upstreamRepo, upstreamBranch)
+            if (!upRef.isSuccessful || upRef.body() == null) {
+                return@withContext Result.failure(Exception("Branch $upstreamBranch tidak ditemukan di upstream $upstreamFull"))
+            }
+            val upCommit = api.getCommit(authHeader, upstreamOwner, upstreamRepo, upRef.body()!!.`object`.sha)
+            val upTree = api.getGitTree(authHeader, upstreamOwner, upstreamRepo, upCommit.tree.sha, recursive = 1)
+                .tree.filter { it.type == "blob" }.associate { it.path to it.sha }
+
+            val dstRef = api.getBranchRef(authHeader, targetOwner, targetRepo, targetBranch)
+            if (!dstRef.isSuccessful || dstRef.body() == null) {
+                return@withContext Result.success(
+                    UpstreamDiffResult(
+                        upstreamFullName = upstreamFull,
+                        targetBranch = targetBranch,
+                        behindBy = upTree.size,
+                        aheadBy = 0,
+                        status = "behind",
+                        summaryMessage = "Branch $targetBranch belum ada di repo Anda (${upTree.size} file siap disinkronkan)."
+                    )
+                )
+            }
+            val dstCommit = api.getCommit(authHeader, targetOwner, targetRepo, dstRef.body()!!.`object`.sha)
+            val dstTree = api.getGitTree(authHeader, targetOwner, targetRepo, dstCommit.tree.sha, recursive = 1)
+                .tree.filter { it.type == "blob" }.associate { it.path to it.sha }
+
+            val changedOrNewInUpstream = upTree.count { (path, sha) -> dstTree[path] != sha }
+            val extraInLocal = dstTree.keys.count { !upTree.containsKey(it) }
+
+            val status = when {
+                changedOrNewInUpstream == 0 && extraInLocal == 0 -> "identical"
+                changedOrNewInUpstream > 0 && extraInLocal > 0 -> "diverged"
+                changedOrNewInUpstream > 0 -> "behind"
+                else -> "ahead"
+            }
+            val msg = when (status) {
+                "identical" -> "Sudah sinkron penuh dengan $upstreamFull@$upstreamBranch."
+                else -> "$changedOrNewInUpstream berkas berbeda/baru di upstream, $extraInLocal berkas lokal tambahan."
+            }
+            Result.success(
+                UpstreamDiffResult(
+                    upstreamFullName = upstreamFull,
+                    targetBranch = targetBranch,
+                    behindBy = changedOrNewInUpstream,
+                    aheadBy = extraInLocal,
+                    status = status,
+                    summaryMessage = msg
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun syncFromUpstream(
+        targetOwner: String,
+        targetRepo: String,
+        targetBranch: String,
+        upstreamOwner: String,
+        upstreamRepo: String,
+        upstreamBranch: String,
+        onProgress: (String) -> Unit = {}
+    ): Result<CommitResult> = withContext(Dispatchers.IO) {
+        val currentToken = _token.value
+        val upstreamFull = "$upstreamOwner/$upstreamRepo"
+        val targetFull = "$targetOwner/$targetRepo"
+
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            onProgress("Menyinkronkan pembaruan dari $upstreamFull@$upstreamBranch...")
+            dbHelper.saveRepoUpstream(
+                RepoUpstreamEntity(
+                    repoFullName = targetFull,
+                    upstreamFullName = upstreamFull,
+                    copiedBranches = targetBranch,
+                    lastSyncedAt = System.currentTimeMillis()
+                )
+            )
+            dbHelper.addInMemoryLog("POST", "/repos/$targetFull/upstream-sync (demo)", 200, 35, "Synced from $upstreamFull")
+            return@withContext Result.success(
+                CommitResult(
+                    success = true,
+                    commitSha = "sync" + (1000..9999).random(),
+                    fullName = targetFull,
+                    fileCount = 2
+                )
+            )
+        }
+
+        try {
+            val authHeader = "Bearer $currentToken"
+            onProgress("Membaca tree terbaru dari $upstreamFull ($upstreamBranch)...")
+            val upRef = api.getBranchRef(authHeader, upstreamOwner, upstreamRepo, upstreamBranch)
+            if (!upRef.isSuccessful || upRef.body() == null) {
+                return@withContext Result.failure(Exception("Branch upstream $upstreamBranch tidak ditemukan"))
+            }
+            val upCommit = api.getCommit(authHeader, upstreamOwner, upstreamRepo, upRef.body()!!.`object`.sha)
+            val upBlobs = api.getGitTree(authHeader, upstreamOwner, upstreamRepo, upCommit.tree.sha, recursive = 1)
+                .tree.filter { it.type == "blob" }
+
+            val dstRef = api.getBranchRef(authHeader, targetOwner, targetRepo, targetBranch)
+            val dstParentSha = if (dstRef.isSuccessful) dstRef.body()?.`object`?.sha else null
+            val dstExistingTree = if (!dstParentSha.isNullOrBlank()) {
+                val c = api.getCommit(authHeader, targetOwner, targetRepo, dstParentSha)
+                api.getGitTree(authHeader, targetOwner, targetRepo, c.tree.sha, recursive = 1)
+                    .tree.filter { it.type == "blob" }.associateBy { it.path }
+            } else emptyMap()
+
+            val changedOrNew = upBlobs.filter { upNode ->
+                dstExistingTree[upNode.path]?.sha != upNode.sha
+            }
+
+            if (changedOrNew.isEmpty()) {
+                dbHelper.markUpstreamSynced(targetFull)
+                return@withContext Result.success(
+                    CommitResult(success = true, commitSha = dstParentSha, fullName = targetFull, fileCount = 0)
+                )
+            }
+
+            val updatedTreeItems = mutableListOf<TreeItem>()
+            changedOrNew.forEachIndexed { idx, node ->
+                onProgress("Sinkronisasi ${idx + 1}/${changedOrNew.size}: ${node.path}")
+                val blobResp = api.getBlob(authHeader, upstreamOwner, upstreamRepo, node.sha)
+                if (!blobResp.isSuccessful || blobResp.body() == null) {
+                    throw Exception("Gagal membaca blob upstream ${node.path}")
+                }
+                val b = blobResp.body()!!
+                val newBlob = api.createBlob(
+                    auth = authHeader,
+                    owner = targetOwner,
+                    repo = targetRepo,
+                    request = BlobRequest(content = b.content.replace("\n", ""), encoding = b.encoding.ifBlank { "base64" })
+                )
+                updatedTreeItems.add(TreeItem(path = node.path, mode = node.mode, type = "blob", sha = newBlob.sha))
+            }
+
+            onProgress("Membuat commit sinkronisasi upstream...")
+            val baseTreeSha = if (!dstParentSha.isNullOrBlank()) {
+                api.getCommit(authHeader, targetOwner, targetRepo, dstParentSha).tree.sha
+            } else null
+
+            val newTree = api.createTree(
+                auth = authHeader,
+                owner = targetOwner,
+                repo = targetRepo,
+                request = TreeRequest(tree = updatedTreeItems, baseTree = baseTreeSha)
+            )
+            val commit = api.createCommit(
+                auth = authHeader,
+                owner = targetOwner,
+                repo = targetRepo,
+                request = CommitRequest(
+                    message = "sync: pull ${changedOrNew.size} updates from $upstreamFull@$upstreamBranch",
+                    tree = newTree.sha,
+                    parents = if (dstParentSha != null) listOf(dstParentSha) else null
+                )
+            )
+            if (dstParentSha != null) {
+                api.updateRef(authHeader, targetOwner, targetRepo, targetBranch, RefRequest(sha = commit.sha))
+            } else {
+                api.createRef(authHeader, targetOwner, targetRepo, RefRequest(ref = "refs/heads/$targetBranch", sha = commit.sha))
+            }
+
+            dbHelper.saveRepoUpstream(
+                RepoUpstreamEntity(
+                    repoFullName = targetFull,
+                    upstreamFullName = upstreamFull,
+                    copiedBranches = targetBranch,
+                    lastSyncedAt = System.currentTimeMillis()
+                )
+            )
+            dbHelper.recordCommit(
+                CommitRecord(
+                    repoName = targetRepo,
+                    owner = targetOwner,
+                    commitSha = commit.sha,
+                    branch = targetBranch,
+                    fileCount = changedOrNew.size,
+                    commitMessage = "Upstream Sync from $upstreamFull",
+                    htmlUrl = commit.htmlUrl ?: "https://github.com/$targetFull/commit/${commit.sha}"
+                )
+            )
+            Result.success(
+                CommitResult(
+                    success = true,
+                    commitSha = commit.sha,
+                    htmlUrl = commit.htmlUrl,
+                    fullName = targetFull,
+                    fileCount = changedOrNew.size
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 }
