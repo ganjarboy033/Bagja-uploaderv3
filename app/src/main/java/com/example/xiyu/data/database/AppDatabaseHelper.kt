@@ -82,7 +82,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
 
     companion object {
         const val DATABASE_NAME = "kruzenlab_backend.db"
-        const val DATABASE_VERSION = 6
+        const val DATABASE_VERSION = 7
 
         private const val TABLE_CONFIG = "app_config"
         private const val COL_ID = "id"
@@ -175,6 +175,16 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         private const val COL_UP_BRANCHES = "copied_branches"
         private const val COL_UP_SYNCED_AT = "last_synced_at"
 
+        private const val TABLE_STAGING_FILES = "staging_files"
+        private const val COL_ST_PATH = "path"
+        private const val COL_ST_RAW_PATH = "raw_relative_path"
+        private const val COL_ST_LOCAL_PATH = "local_staging_path"
+        private const val COL_ST_CONTENT_B64 = "content_base64"
+        private const val COL_ST_SIZE = "size_bytes"
+        private const val COL_ST_SELECTED = "is_selected"
+        private const val COL_ST_MODIFIED = "is_modified"
+        private const val COL_ST_UPDATED_AT = "updated_at"
+
         @Volatile
         private var instance: AppDatabaseHelper? = null
 
@@ -184,6 +194,9 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             }
         }
     }
+
+    private val appContext: Context = context.applicationContext
+    private val stagingDbLock = Any()
 
     private val _configState = MutableStateFlow(AppConfigEntity())
     val configState: StateFlow<AppConfigEntity> = _configState.asStateFlow()
@@ -212,6 +225,12 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
     private val _repoUpstreams = MutableStateFlow<List<RepoUpstreamEntity>>(emptyList())
     val repoUpstreams: StateFlow<List<RepoUpstreamEntity>> = _repoUpstreams.asStateFlow()
 
+    private val _stagedFiles = MutableStateFlow<List<com.example.xiyu.data.model.FileEntry>>(emptyList())
+    val stagedFiles: StateFlow<List<com.example.xiyu.data.model.FileEntry>> = _stagedFiles.asStateFlow()
+
+    private val _modifiedStagedPaths = MutableStateFlow<Set<String>>(emptySet())
+    val modifiedStagedPaths: StateFlow<Set<String>> = _modifiedStagedPaths.asStateFlow()
+
     init {
         loadConfigSynchronously()
         refreshLogsSynchronously()
@@ -221,6 +240,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         refreshUploadQueueSynchronously()
         refreshWebhooksSynchronously()
         refreshUpstreamsSynchronously()
+        refreshStagedFilesSynchronously()
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -306,6 +326,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         createDownloadsAndQueueTables(db)
         createWebhooksTable(db)
         createUpstreamsTable(db)
+        createStagingFilesTable(db)
 
         val initialValues = ContentValues().apply {
             put(COL_ID, 1)
@@ -401,6 +422,23 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         )
     }
 
+    private fun createStagingFilesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_STAGING_FILES (
+                $COL_ST_PATH TEXT PRIMARY KEY,
+                $COL_ST_RAW_PATH TEXT,
+                $COL_ST_LOCAL_PATH TEXT,
+                $COL_ST_CONTENT_B64 TEXT,
+                $COL_ST_SIZE INTEGER DEFAULT 0,
+                $COL_ST_SELECTED INTEGER DEFAULT 1,
+                $COL_ST_MODIFIED INTEGER DEFAULT 0,
+                $COL_ST_UPDATED_AT INTEGER DEFAULT 0
+            )
+            """.trimIndent()
+        )
+    }
+
     private fun ensureTableColumn(db: SQLiteDatabase, tableName: String, columnName: String, definition: String) {
         val existingCols = mutableSetOf<String>()
         db.rawQuery("PRAGMA table_info($tableName)", null).use { cursor ->
@@ -452,6 +490,9 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         }
         if (oldVersion < 6) {
             createUpstreamsTable(db)
+        }
+        if (oldVersion < 7) {
+            createStagingFilesTable(db)
         }
     }
 
@@ -1033,11 +1074,159 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         db.delete(TABLE_COMMITS, null, null)
         db.delete(TABLE_LOGS, null, null)
         db.delete(TABLE_UPLOAD_QUEUE, null, null)
+        db.delete(TABLE_STAGING_FILES, null, null)
         val resetConfig = AppConfigEntity()
         saveConfig(resetConfig)
         _commitHistory.value = emptyList()
         _recentLogs.value = emptyList()
         _latestHttpError.value = null
         _uploadQueue.value = emptyList()
+        _stagedFiles.value = emptyList()
+        _modifiedStagedPaths.value = emptySet()
+    }
+
+    // --- Shared Staging Files (Single Source of Truth between UploadScreen & StagingFilesActivity) ---
+
+    private fun stagingWorkspaceDir(): java.io.File {
+        return java.io.File(appContext.filesDir, "kruzen_staging_workspace").apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    private fun normalizeEntryForSqlite(entry: com.example.xiyu.data.model.FileEntry): com.example.xiyu.data.model.FileEntry {
+        // Offload large base64 payloads (>32KB) onto disk so SQLite never exceeds CursorWindow limits
+        if (entry.localStagingPath.isNullOrBlank() && entry.contentBase64.length > 32768) {
+            return try {
+                val bytes = android.util.Base64.decode(entry.contentBase64, android.util.Base64.DEFAULT)
+                val safeName = java.util.UUID.randomUUID().toString() + "_" +
+                    entry.path.substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "_").take(40)
+                val outFile = java.io.File(stagingWorkspaceDir(), safeName)
+                outFile.writeBytes(bytes)
+                entry.copy(
+                    contentBase64 = "",
+                    localStagingPath = outFile.absolutePath,
+                    size = bytes.size.toLong()
+                )
+            } catch (_: Exception) {
+                entry
+            }
+        }
+        return entry
+    }
+
+    fun refreshStagedFilesSynchronously() {
+        synchronized(stagingDbLock) {
+            try {
+                val db = readableDatabase
+                val list = mutableListOf<com.example.xiyu.data.model.FileEntry>()
+                val modSet = mutableSetOf<String>()
+                db.rawQuery("SELECT * FROM $TABLE_STAGING_FILES ORDER BY $COL_ST_PATH ASC", null).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val path = cursor.getStringOrDefault(COL_ST_PATH, "")
+                        if (path.isBlank()) continue
+                        val rawPath = cursor.getStringOrDefault(COL_ST_RAW_PATH, path).ifBlank { path }
+                        val localPath = cursor.getStringOrDefault(COL_ST_LOCAL_PATH, "").ifBlank { null }
+                        val b64 = cursor.getStringOrDefault(COL_ST_CONTENT_B64, "")
+                        val sizeIdx = cursor.getColumnIndex(COL_ST_SIZE)
+                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                        val selected = cursor.getIntOrDefault(COL_ST_SELECTED, 1) == 1
+                        val modified = cursor.getIntOrDefault(COL_ST_MODIFIED, 0) == 1
+                        if (modified) modSet.add(path)
+                        list.add(
+                            com.example.xiyu.data.model.FileEntry(
+                                path = path,
+                                contentBase64 = b64,
+                                size = size,
+                                isSelected = selected,
+                                rawRelativePath = rawPath,
+                                localStagingPath = localPath
+                            )
+                        )
+                    }
+                }
+                _stagedFiles.value = list
+                _modifiedStagedPaths.value = modSet
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun replaceAllStagedFiles(
+        entries: List<com.example.xiyu.data.model.FileEntry>,
+        modifiedPaths: Set<String> = _modifiedStagedPaths.value
+    ) {
+        synchronized(stagingDbLock) {
+            val normalized = entries.map { normalizeEntryForSqlite(it) }
+            val validModified = modifiedPaths.intersect(normalized.map { it.path }.toSet())
+            _stagedFiles.value = normalized
+            _modifiedStagedPaths.value = validModified
+            try {
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
+                    db.delete(TABLE_STAGING_FILES, null, null)
+                    val now = System.currentTimeMillis()
+                    normalized.forEach { entry ->
+                        val values = ContentValues().apply {
+                            put(COL_ST_PATH, entry.path)
+                            put(COL_ST_RAW_PATH, entry.rawRelativePath)
+                            put(COL_ST_LOCAL_PATH, entry.localStagingPath ?: "")
+                            put(COL_ST_CONTENT_B64, if (entry.localStagingPath.isNullOrBlank()) entry.contentBase64 else "")
+                            put(COL_ST_SIZE, entry.size)
+                            put(COL_ST_SELECTED, if (entry.isSelected) 1 else 0)
+                            put(COL_ST_MODIFIED, if (entry.path in validModified) 1 else 0)
+                            put(COL_ST_UPDATED_AT, now)
+                        }
+                        db.insertWithOnConflict(TABLE_STAGING_FILES, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                    }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun updateStagedFileContent(path: String, updatedBytes: ByteArray) {
+        synchronized(stagingDbLock) {
+            val existing = _stagedFiles.value.firstOrNull { it.path == path } ?: return
+            val targetLocalFile = if (!existing.localStagingPath.isNullOrBlank()) {
+                java.io.File(existing.localStagingPath).apply { parentFile?.mkdirs() }
+            } else {
+                val safeName = java.util.UUID.randomUUID().toString() + "_" +
+                    path.substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "_").take(40)
+                java.io.File(stagingWorkspaceDir(), safeName)
+            }
+            runCatching { targetLocalFile.writeBytes(updatedBytes) }
+            val updatedEntry = existing.copy(
+                contentBase64 = "",
+                localStagingPath = targetLocalFile.absolutePath,
+                size = updatedBytes.size.toLong()
+            )
+            val nextList = _stagedFiles.value.map { if (it.path == path) updatedEntry else it }
+            val nextModified = _modifiedStagedPaths.value + path
+            replaceAllStagedFiles(nextList, nextModified)
+        }
+    }
+
+    fun markStagedPathModified(path: String) {
+        synchronized(stagingDbLock) {
+            val nextMod = _modifiedStagedPaths.value + path
+            _modifiedStagedPaths.value = nextMod
+            try {
+                val db = writableDatabase
+                val values = ContentValues().apply {
+                    put(COL_ST_MODIFIED, 1)
+                    put(COL_ST_UPDATED_AT, System.currentTimeMillis())
+                }
+                db.update(TABLE_STAGING_FILES, values, "$COL_ST_PATH = ?", arrayOf(path))
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun clearStagedWorkspaceFiles() {
+        synchronized(stagingDbLock) {
+            runCatching { stagingWorkspaceDir().deleteRecursively() }
+            replaceAllStagedFiles(emptyList(), emptySet())
+        }
     }
 }

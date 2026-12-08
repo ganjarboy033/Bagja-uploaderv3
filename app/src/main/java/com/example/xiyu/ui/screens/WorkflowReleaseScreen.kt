@@ -433,6 +433,7 @@ fun WorkflowReleaseScreen(
             } else {
                 when (selectedTab) {
                     0 -> releasesListItems(
+                        repoFullName = selectedRepo?.fullName ?: "",
                         releases = releases,
                         filteredReleases = filteredReleases,
                         releaseSearch = releaseSearch,
@@ -443,6 +444,7 @@ fun WorkflowReleaseScreen(
                         tokens = tokens
                     )
                     1 -> actionsListItems(
+                        repoFullName = selectedRepo?.fullName ?: "",
                         runs = workflowRuns,
                         filteredRuns = filteredRuns,
                         workflowNames = workflowNames,
@@ -474,6 +476,7 @@ fun WorkflowReleaseScreen(
                         }
                     )
                     2 -> branchesListItems(
+                        repoFullName = selectedRepo?.fullName ?: "",
                         branches = branches,
                         filteredBranches = filteredBranches,
                         defaultBranch = defaultBranch,
@@ -1336,6 +1339,7 @@ private fun WorkflowRunDetailDialog(
 }
 
 private fun LazyListScope.releasesListItems(
+    repoFullName: String,
     releases: List<GitHubRelease>,
     filteredReleases: List<GitHubRelease>,
     releaseSearch: String,
@@ -1425,6 +1429,54 @@ private fun LazyListScope.releasesListItems(
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         ThinHighlightText("Dibuat: ${rel.createdAt ?: "Baru saja"}", color = palette.textMuted)
+
+                        if (repoFullName.isNotBlank() || !rel.htmlUrl.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            CopyAndOpenUrlButtons(
+                                url = GitHubLinkBuilder.releaseUrl(repoFullName, rel.tagName, rel.htmlUrl),
+                                label = "URL Release ${rel.tagName}",
+                                copyText = "Salin Link Release",
+                                openText = "Buka Browser",
+                                copyTestTag = "release_copy_url_${rel.id}",
+                                openTestTag = "release_open_url_${rel.id}"
+                            )
+                        }
+
+                        if (!rel.assets.isNullOrEmpty()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            HorizontalDivider(color = palette.border)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text("Assets Unduhan (${rel.assets.size}):", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.dark)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                rel.assets.forEach { asset ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = palette.cream.copy(alpha = 0.6f),
+                                        border = BorderStroke(0.5.dp, palette.border),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                text = "${asset.name} (${ZipExtractor.formatSize(asset.size)})",
+                                                fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.dark
+                                            )
+                                            CopyAndOpenUrlButtons(
+                                                url = asset.browserDownloadUrl,
+                                                label = "URL Unduh ${asset.name}",
+                                                copyText = "Salin Link Unduh",
+                                                openText = "Unduh di Browser",
+                                                copyTestTag = "asset_copy_url_${asset.id}",
+                                                openTestTag = "asset_open_url_${asset.id}"
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1433,6 +1485,7 @@ private fun LazyListScope.releasesListItems(
 }
 
 private fun LazyListScope.actionsListItems(
+    repoFullName: String,
     runs: List<WorkflowRun>,
     filteredRuns: List<WorkflowRun>,
     workflowNames: List<String>,
@@ -1519,34 +1572,43 @@ private fun LazyListScope.actionsListItems(
                     border = BorderStroke(0.75.dp, palette.border),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(tokens.cardPadding),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = if (isSuccess) Icons.Default.CheckCircle
-                            else if (isFailure) Icons.Default.Cancel
-                            else Icons.Default.HourglassEmpty,
-                            contentDescription = null,
-                            tint = if (isSuccess) Color(0xFF22C55E)
-                            else if (isFailure) Color(0xFFEF4444)
-                            else Color(0xFFF59E0B),
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(text = run.name ?: "CI Build Workflow", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = palette.dark)
-                            ThinHighlightText("Branch: ${run.headBranch ?: "main"} · Status: ${run.status} (${run.conclusion ?: "running"}) · Tap untuk Log & APK", color = palette.textMuted)
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Button(
-                            onClick = { onRerun(run.id) },
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
-                            shape = RoundedCornerShape(tokens.smallCornerRadius),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    Column(modifier = Modifier.fillMaxWidth().padding(tokens.cardPadding)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Re-run", fontSize = 10.sp)
+                            Icon(
+                                imageVector = if (isSuccess) Icons.Default.CheckCircle
+                                else if (isFailure) Icons.Default.Cancel
+                                else Icons.Default.HourglassEmpty,
+                                contentDescription = null,
+                                tint = if (isSuccess) Color(0xFF22C55E)
+                                else if (isFailure) Color(0xFFEF4444)
+                                else Color(0xFFF59E0B),
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(text = run.name ?: "CI Build Workflow", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = palette.dark)
+                                ThinHighlightText("Branch: ${run.headBranch ?: "main"} · Status: ${run.status} (${run.conclusion ?: "running"}) · Tap untuk Log & APK", color = palette.textMuted)
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Button(
+                                onClick = { onRerun(run.id) },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
+                                shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text("Re-run", fontSize = 10.sp)
+                            }
                         }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        CopyAndOpenUrlButtons(
+                            url = GitHubLinkBuilder.workflowRunUrl(repoFullName, run.id, run.htmlUrl),
+                            label = "URL Workflow Run #${run.id}",
+                            copyText = "Salin Link Run",
+                            openText = "Buka Browser"
+                        )
                     }
                 }
             }
@@ -1555,6 +1617,7 @@ private fun LazyListScope.actionsListItems(
 }
 
 private fun LazyListScope.branchesListItems(
+    repoFullName: String,
     branches: List<GitHubBranch>,
     filteredBranches: List<GitHubBranch>,
     defaultBranch: String,
@@ -1658,6 +1721,8 @@ private fun LazyListScope.branchesListItems(
                             if (isActive) {
                                 ThinHighlightBadge("Active", badgeColor = palette.dark)
                             }
+                            val branchContext = androidx.compose.ui.platform.LocalContext.current
+                            val branchToast = LocalToastController.current
                             Box {
                                 IconButton(
                                     onClick = { menuExpanded = true },
@@ -1669,6 +1734,32 @@ private fun LazyListScope.branchesListItems(
                                     expanded = menuExpanded,
                                     onDismissRequest = { menuExpanded = false }
                                 ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Salin Link Branch") },
+                                        leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            copyUrlToClipboard(
+                                                branchContext,
+                                                "URL Branch ${b.name}",
+                                                GitHubLinkBuilder.treeUrl(repoFullName, b.name),
+                                                branchToast
+                                            )
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Buka Branch di Browser") },
+                                        leadingIcon = { Icon(Icons.Default.OpenInNew, null) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            openUrlInBrowser(
+                                                branchContext,
+                                                GitHubLinkBuilder.treeUrl(repoFullName, b.name),
+                                                branchToast
+                                            )
+                                        }
+                                    )
+                                    HorizontalDivider()
                                     DropdownMenuItem(
                                         text = { Text("Pilih sebagai Active Branch") },
                                         leadingIcon = { Icon(Icons.Default.CheckCircleOutline, null) },

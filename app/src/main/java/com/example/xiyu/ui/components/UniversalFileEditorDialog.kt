@@ -76,6 +76,8 @@ fun UniversalFileEditorDialog(
     initialBytes: ByteArray,
     allowRemoteCommit: Boolean = true,
     isSaving: Boolean = false,
+    remoteHtmlUrl: String? = null,
+    remoteRawUrl: String? = null,
     onRunWorkflow: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSaveBytes: (newBytes: ByteArray, commitMessage: String) -> Unit
@@ -319,6 +321,40 @@ fun UniversalFileEditorDialog(
                             Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("Run Workflow", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (!remoteHtmlUrl.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = { copyUrlToClipboard(context, "URL File GitHub", remoteHtmlUrl, toastController) },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, tint = palette.dark, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Salin URL", fontSize = 10.sp, color = palette.dark)
+                        }
+                        OutlinedButton(
+                            onClick = { openUrlInBrowser(context, remoteHtmlUrl, toastController) },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(Icons.Default.OpenInNew, contentDescription = null, tint = palette.rose, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Buka Browser", fontSize = 10.sp, color = palette.rose)
+                        }
+                    }
+                    if (!remoteRawUrl.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = { copyUrlToClipboard(context, "Raw URL", remoteRawUrl, toastController) },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(Icons.Default.Link, contentDescription = null, tint = palette.dark, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Salin Raw", fontSize = 10.sp, color = palette.dark)
                         }
                     }
                 }

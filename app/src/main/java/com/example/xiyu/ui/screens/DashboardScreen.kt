@@ -3,6 +3,7 @@ package com.example.xiyu.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -16,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -38,6 +40,7 @@ fun DashboardScreen(
     modifier: Modifier = Modifier
 ) {
     val repository = appViewModel.repository
+    val context = LocalContext.current
     val scrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
     val toastController = LocalToastController.current
@@ -536,6 +539,40 @@ fun DashboardScreen(
                                     tint = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.size(18.dp)
                                 )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        val repoHtml = GitHubLinkBuilder.repoUrl(repo.fullName, repo.htmlUrl)
+                        val cloneHttps = GitHubLinkBuilder.cloneHttpsUrl(repo.fullName)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CopyAndOpenUrlButtons(
+                                url = repoHtml,
+                                label = "URL Repo ${repo.name}",
+                                copyText = "Salin Link Repo",
+                                openText = "Buka Browser",
+                                copyTestTag = "dashboard_copy_repo_url_${repo.id}",
+                                openTestTag = "dashboard_open_repo_url_${repo.id}"
+                            )
+                            OutlinedButton(
+                                onClick = { copyUrlToClipboard(context, "URL Clone HTTPS", cloneHttps, toastController) },
+                                shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .testTag("dashboard_copy_clone_url_${repo.id}")
+                            ) {
+                                Icon(Icons.Default.Terminal, contentDescription = null, tint = palette.dark, modifier = Modifier.size(13.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Salin Clone .git", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.dark, maxLines = 1, softWrap = false)
                             }
                         }
                     }

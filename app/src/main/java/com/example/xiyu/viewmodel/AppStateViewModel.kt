@@ -143,6 +143,25 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     private var cicdPollingJob: Job? = null
 
     init {
+        // Sync staged files from shared SQLite Single Source of Truth
+        viewModelScope.launch {
+            repository.dbHelper.stagedFiles.collect { dbEntries ->
+                _uploaderState.update { st ->
+                    if (st.entries == dbEntries) {
+                        st
+                    } else {
+                        val validPaths = dbEntries.associateBy { it.path }
+                        val nextMap = st.assignedPartByPath.filterKeys { validPaths[it]?.isSelected == true }
+                        st.copy(
+                            entries = dbEntries,
+                            totalStagedBytes = dbEntries.sumOf { it.size },
+                            assignedPartByPath = nextMap
+                        )
+                    }
+                }
+            }
+        }
+
         // Automatically clear explorer cache & reload workspace whenever account/login/logout/demo switches
         viewModelScope.launch {
             repository.authRevision.drop(1).collect {
@@ -154,6 +173,10 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 refreshExplorerRepos(resetPath = true)
             }
         }
+    }
+
+    fun reloadStagedFilesFromDb() {
+        repository.dbHelper.refreshStagedFilesSynchronously()
     }
 
     // Dashboard Manual Refresh (Zero auto-reset on tab revisit)
@@ -408,10 +431,79 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
     // Uploader Persistent Staging & WorkManager Execution
     fun updateUploader(transform: (UploaderUiState) -> UploaderUiState) {
-        _uploaderState.update(transform)
+        var entriesChanged = false
+        var latestEntries: List<FileEntry> = emptyList()
+        _uploaderState.update { prev ->
+            val next = transform(prev)
+            if (next.entries != prev.entries) {
+                entriesChanged = true
+                latestEntries = next.entries
+                next.copy(totalStagedBytes = next.entries.sumOf { it.size })
+            } else {
+                next
+            }
+        }
+        if (entriesChanged) {
+            repository.dbHelper.replaceAllStagedFiles(latestEntries)
+        }
+    }
+
+    fun updateStagedFileBytes(path: String, updatedBytes: ByteArray) {
+        repository.dbHelper.updateStagedFileContent(path, updatedBytes)
+    }
+
+    fun setAllStagedSelected(selected: Boolean) {
+        val updated = _uploaderState.value.entries.map { it.copy(isSelected = selected) }
+        repository.dbHelper.replaceAllStagedFiles(updated)
+    }
+
+    fun deleteStagedPath(path: String) {
+        val current = _uploaderState.value.entries
+        val target = current.firstOrNull { it.path == path }
+        if (target?.localStagingPath != null && current.count { it.localStagingPath == target.localStagingPath } == 1) {
+            runCatching { File(target.localStagingPath).delete() }
+        }
+        val nextList = current.filterNot { it.path == path }
+        repository.dbHelper.replaceAllStagedFiles(nextList)
+    }
+
+    fun renameStagedPath(oldPath: String, nextPath: String) {
+        val current = _uploaderState.value.entries
+        val nextList = current.map {
+            if (it.path == oldPath) it.copy(path = nextPath, rawRelativePath = nextPath) else it
+        }
+        val nextModified = repository.dbHelper.modifiedStagedPaths.value.map {
+            if (it == oldPath) nextPath else it
+        }.toSet() + nextPath
+        repository.dbHelper.replaceAllStagedFiles(nextList, nextModified)
+    }
+
+    fun copyOrMoveStagedPath(source: FileEntry, destFolder: String, isCopy: Boolean): String {
+        val folder = destFolder.trim().trim('/')
+        val fileName = source.path.substringAfterLast('/')
+        val nextPath = if (folder.isBlank()) fileName else "$folder/$fileName"
+        val current = _uploaderState.value.entries
+        val newItem = if (isCopy && !source.localStagingPath.isNullOrBlank() && File(source.localStagingPath).exists()) {
+            // Give copied file an independent local file so edits don't mutate the original
+            val copyDir = File(getApplication<Application>().filesDir, "kruzen_staging_workspace").apply { if (!exists()) mkdirs() }
+            val copyFile = File(copyDir, "${UUID.randomUUID()}_$fileName")
+            runCatching { File(source.localStagingPath).copyTo(copyFile, overwrite = true) }
+            source.copy(path = nextPath, rawRelativePath = nextPath, localStagingPath = copyFile.absolutePath)
+        } else {
+            source.copy(path = nextPath, rawRelativePath = nextPath)
+        }
+        val nextList = if (isCopy) {
+            current.filterNot { it.path == nextPath } + newItem
+        } else {
+            current.filterNot { it.path == source.path || it.path == nextPath } + newItem
+        }
+        val nextModified = (repository.dbHelper.modifiedStagedPaths.value - (if (isCopy) emptySet() else setOf(source.path))) + nextPath
+        repository.dbHelper.replaceAllStagedFiles(nextList, nextModified)
+        return nextPath
     }
 
     fun toggleIncludeParentFolder(includeParent: Boolean) {
+        var nextEntriesToSave: List<FileEntry>? = null
         _uploaderState.update { st ->
             val folderName = st.selectedFolderName
             if (folderName.isNullOrBlank()) {
@@ -429,9 +521,11 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                         entry
                     }
                 }
+                nextEntriesToSave = updated
                 st.copy(includeParentFolderInPath = includeParent, entries = updated)
             }
         }
+        nextEntriesToSave?.let { repository.dbHelper.replaceAllStagedFiles(it) }
     }
 
     fun applyStagedEntriesMerge(
@@ -439,10 +533,12 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         replaceConflicts: Boolean,
         archiveName: String? = null,
         folderName: String? = null,
-        sourceModeName: String? = null
+        sourceModeName: String? = null,
+        markAsModified: Boolean = false
     ): Pair<Int, Int> {
         var addedCount = 0
         var replacedCount = 0
+        var mergedResult: List<FileEntry> = emptyList()
         _uploaderState.update { st ->
             val map = linkedMapOf<String, FileEntry>()
             st.entries.forEach { map[it.path] = it }
@@ -458,6 +554,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 }
             }
             val mergedList = map.values.toList()
+            mergedResult = mergedList
             st.copy(
                 entries = mergedList,
                 totalStagedBytes = mergedList.sumOf { it.size },
@@ -467,14 +564,22 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 lastSuccessResult = null
             )
         }
+        val nextMod = if (markAsModified) {
+            repository.dbHelper.modifiedStagedPaths.value + incoming.map { it.path }
+        } else {
+            repository.dbHelper.modifiedStagedPaths.value
+        }
+        repository.dbHelper.replaceAllStagedFiles(mergedResult, nextMod)
         return addedCount to replacedCount
     }
 
     fun toggleStagedEntrySelection(path: String, selected: Boolean) {
+        var latestEntries: List<FileEntry> = emptyList()
         _uploaderState.update { st ->
             val updated = st.entries.map {
                 if (it.path == path) it.copy(isSelected = selected) else it
             }
+            latestEntries = updated
             val nextMap = st.assignedPartByPath.toMutableMap()
             if (st.splitParts.isNotEmpty()) {
                 if (selected && !nextMap.containsKey(path)) {
@@ -485,17 +590,20 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             }
             st.copy(entries = updated, assignedPartByPath = nextMap)
         }
+        repository.dbHelper.replaceAllStagedFiles(latestEntries)
     }
 
     fun toggleStagedFolderSelection(folderPrefix: String, selected: Boolean) {
-        val normalizedPrefix = if (folderPrefix.isEmpty()) "" else folderPrefix.trimEnd('/') + "/"
+        val normalizedPrefix = if (folderPrefix.isEmpty()) "" else folderPrefix.trim().trimEnd('/') + "/"
+        var latestEntries: List<FileEntry> = emptyList()
         _uploaderState.update { st ->
             val nextMap = st.assignedPartByPath.toMutableMap()
             val updated = st.entries.map { entry ->
+                val clean = entry.path.replace("\\", "/").trimStart('/')
                 val matches = if (normalizedPrefix.isEmpty()) {
-                    !entry.path.contains('/')
+                    !clean.contains('/')
                 } else {
-                    entry.path.startsWith(normalizedPrefix)
+                    clean.startsWith(normalizedPrefix, ignoreCase = false)
                 }
                 if (matches) {
                     if (st.splitParts.isNotEmpty()) {
@@ -508,12 +616,15 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     entry.copy(isSelected = selected)
                 } else entry
             }
+            latestEntries = updated
             st.copy(entries = updated, assignedPartByPath = nextMap)
         }
+        repository.dbHelper.replaceAllStagedFiles(latestEntries)
     }
 
     fun removeSelectedStagedEntries(): Int {
         var removed = 0
+        var latestEntries: List<FileEntry> = emptyList()
         _uploaderState.update { st ->
             val toKeep = mutableListOf<FileEntry>()
             val nextMap = st.assignedPartByPath.toMutableMap()
@@ -528,12 +639,14 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     toKeep.add(entry)
                 }
             }
+            latestEntries = toKeep
             st.copy(
                 entries = toKeep,
                 assignedPartByPath = nextMap,
                 totalStagedBytes = toKeep.sumOf { it.size }
             )
         }
+        repository.dbHelper.replaceAllStagedFiles(latestEntries)
         return removed
     }
 
@@ -552,6 +665,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 lastSuccessResult = null
             )
         }
+        repository.dbHelper.clearStagedWorkspaceFiles()
     }
 
     fun scanStagedGarbage(): BuildGarbageScanResult = UploadGarbageFilter.scanEntries(_uploaderState.value.entries)
@@ -559,6 +673,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     fun uncheckGarbagePaths(garbagePaths: Set<String>): Int {
         if (garbagePaths.isEmpty()) return 0
         var count = 0
+        var latestEntries: List<FileEntry> = emptyList()
         _uploaderState.update { st ->
             val nextMap = st.assignedPartByPath.toMutableMap()
             val updated = st.entries.map { entry ->
@@ -570,8 +685,10 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     entry
                 }
             }
+            latestEntries = updated
             st.copy(entries = updated, assignedPartByPath = nextMap)
         }
+        repository.dbHelper.replaceAllStagedFiles(latestEntries)
         return count
     }
 
@@ -624,22 +741,25 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
     fun removeSplitPart(partIndex: Int) {
         if (partIndex <= 1) return
+        var latestEntries: List<FileEntry> = emptyList()
         _uploaderState.update { st ->
             val remaining = st.splitParts.filterNot { it.partIndex == partIndex }
             if (remaining.size <= 1) {
-                // Exit split mode if back to 1 part
                 val updatedEntries = st.entries.map { entry ->
                     if (st.assignedPartByPath[entry.path] == partIndex) entry.copy(isSelected = false) else entry
                 }
+                latestEntries = updatedEntries
                 st.copy(splitParts = emptyList(), assignedPartByPath = emptyMap(), entries = updatedEntries)
             } else {
                 val updatedEntries = st.entries.map { entry ->
                     if (st.assignedPartByPath[entry.path] == partIndex) entry.copy(isSelected = false) else entry
                 }
+                latestEntries = updatedEntries
                 val nextMap = st.assignedPartByPath.filterValues { it != partIndex }
                 st.copy(splitParts = remaining, assignedPartByPath = nextMap, entries = updatedEntries)
             }
         }
+        repository.dbHelper.replaceAllStagedFiles(latestEntries)
     }
 
     fun updateSplitPart(partIndex: Int, transform: (SplitBatchPart) -> SplitBatchPart) {
@@ -653,10 +773,11 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun assignEntryToPart(path: String, partIndex: Int, assign: Boolean) {
+        var latestEntries: List<FileEntry> = emptyList()
         _uploaderState.update { st ->
             val nextMap = st.assignedPartByPath.toMutableMap()
             if (assign) {
-                nextMap[path] = partIndex // Mutually exclusive across all parts
+                nextMap[path] = partIndex
             } else if (nextMap[path] == partIndex) {
                 nextMap.remove(path)
             }
@@ -667,12 +788,15 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     entry
                 }
             }
+            latestEntries = updatedEntries
             st.copy(entries = updatedEntries, assignedPartByPath = nextMap)
         }
+        repository.dbHelper.replaceAllStagedFiles(latestEntries)
     }
 
     fun assignFolderToPart(folderPrefix: String, partIndex: Int, assign: Boolean) {
         val normalizedPrefix = if (folderPrefix.isEmpty()) "" else folderPrefix.trimEnd('/') + "/"
+        var latestEntries: List<FileEntry> = emptyList()
         _uploaderState.update { st ->
             val nextMap = st.assignedPartByPath.toMutableMap()
             val updatedEntries = st.entries.map { entry ->
@@ -692,8 +816,10 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     entry
                 }
             }
+            latestEntries = updatedEntries
             st.copy(entries = updatedEntries, assignedPartByPath = nextMap)
         }
+        repository.dbHelper.replaceAllStagedFiles(latestEntries)
     }
 
     fun autoSplitStagedFiles(): Map<Int, Int> {
@@ -704,7 +830,6 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             .ifEmpty { st.entries }
         if (eligible.isEmpty()) return emptyMap()
 
-        // Balance roughly by file count & byte size evenly across parts
         val sortedBySizeDesc = eligible.sortedByDescending { it.size }
         val partByteTotals = LongArray(parts.size)
         val partCounts = IntArray(parts.size)
@@ -725,12 +850,15 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             nextMap[entry.path] = partIndices[bestBucket]
         }
 
+        var latestEntries: List<FileEntry> = emptyList()
         _uploaderState.update { cur ->
             val updatedEntries = cur.entries.map { entry ->
                 entry.copy(isSelected = nextMap.containsKey(entry.path))
             }
+            latestEntries = updatedEntries
             cur.copy(entries = updatedEntries, assignedPartByPath = nextMap)
         }
+        repository.dbHelper.replaceAllStagedFiles(latestEntries)
         return parts.mapIndexed { idx, part -> part.partIndex to partCounts[idx] }.toMap()
     }
 

@@ -4,14 +4,16 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.media.MediaPlayer
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -24,7 +26,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -45,28 +50,96 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
-import java.io.OutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
+private data class StagingFolderRow(
+    val fullPath: String,
+    val name: String,
+    val fileCount: Int,
+    val selectedCount: Int,
+    val totalBytes: Long,
+    val allSelected: Boolean,
+    val hasModified: Boolean
+)
+
+private sealed interface StagingTreeNode {
+    val key: String
+    val depth: Int
+
+    data class FolderNode(
+        override val key: String,
+        val fullPath: String,
+        val name: String,
+        override val depth: Int,
+        val fileCount: Int,
+        val selectedCount: Int,
+        val totalBytes: Long,
+        val allSelected: Boolean,
+        val isExpanded: Boolean
+    ) : StagingTreeNode
+
+    data class FileNode(
+        override val key: String,
+        val entry: FileEntry,
+        val displayName: String,
+        override val depth: Int
+    ) : StagingTreeNode
+}
+
 class StagingFilesActivity : ComponentActivity() {
+
+    companion object {
+        const val EXTRA_INITIAL_PATH = "extra_initial_path"
+        const val EXTRA_INITIAL_VIEW_MODE = "extra_initial_view_mode"
+        const val VIEW_MODE_DIR = "DIR"
+        const val VIEW_MODE_TREE = "TREE"
+        const val VIEW_MODE_ALL = "ALL"
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        val initialPath = intent?.getStringExtra(EXTRA_INITIAL_PATH)?.trim('/') ?: ""
+        val initialViewMode = intent?.getStringExtra(EXTRA_INITIAL_VIEW_MODE)
+            ?.takeIf { it in setOf(VIEW_MODE_DIR, VIEW_MODE_TREE, VIEW_MODE_ALL) }
+            ?: VIEW_MODE_DIR
+
         setContent {
             val context = LocalContext.current
             val scope = rememberCoroutineScope()
             val toastController = remember { ToastController() }
 
             val appViewModel = remember { AppStateViewModel(application) }
-            val uploaderState by appViewModel.uploaderState.collectAsState()
+            LaunchedEffect(Unit) {
+                appViewModel.reloadStagedFilesFromDb()
+            }
 
-            var currentPath by remember { mutableStateOf("") }
+            // Single Source of Truth directly from shared SQLite staging table
+            val entries by appViewModel.repository.dbHelper.stagedFiles.collectAsState()
+            val modifiedPaths by appViewModel.repository.dbHelper.modifiedStagedPaths.collectAsState()
+            val appConfig by appViewModel.repository.dbHelper.configState.collectAsState()
+
+            var currentPath by remember { mutableStateOf(initialPath) }
+            var viewMode by remember { mutableStateOf(initialViewMode) }
             var searchQuery by remember { mutableStateOf("") }
             var categoryFilter by remember { mutableStateOf("ALL") } // ALL, CODE, IMAGE, MEDIA, OTHER
             var selectionFilter by remember { mutableStateOf("ALL") } // ALL, SELECTED, UNSELECTED
-            var modifiedPaths by remember { mutableStateOf(setOf<String>()) }
+            var expandedTreeFolders by remember { mutableStateOf<Set<String>>(emptySet()) }
+            var treeInitialized by remember { mutableStateOf(false) }
+
+            LaunchedEffect(entries) {
+                if (!treeInitialized && entries.isNotEmpty()) {
+                    // Expand top-level folders initially in Directory Tree mode
+                    val topFolders = entries.mapNotNull { e ->
+                        val clean = e.path.replace("\\", "/").trimStart('/')
+                        if (clean.contains('/')) clean.substringBefore('/') else null
+                    }.toSet()
+                    expandedTreeFolders = topFolders
+                    treeInitialized = true
+                }
+            }
 
             // Dialog / Sheet states
             var inspectTargetEntry by remember { mutableStateOf<FileEntry?>(null) }
@@ -75,24 +148,26 @@ class StagingFilesActivity : ComponentActivity() {
             var mediaPreviewEntry by remember { mutableStateOf<FileEntry?>(null) }
             var showNewFolderDialog by remember { mutableStateOf(false) }
             var showNewFileDialog by remember { mutableStateOf(false) }
+            var showFabMenu by remember { mutableStateOf(false) }
             var itemToRename by remember { mutableStateOf<FileEntry?>(null) }
             var itemToCopy by remember { mutableStateOf<FileEntry?>(null) }
             var itemToMove by remember { mutableStateOf<FileEntry?>(null) }
+            var folderToDelete by remember { mutableStateOf<StagingFolderRow?>(null) }
+
+            BackHandler(enabled = viewMode == VIEW_MODE_DIR && currentPath.isNotBlank()) {
+                currentPath = if (currentPath.contains('/')) currentPath.substringBeforeLast('/') else ""
+            }
 
             // Launchers
             val exportSingleFileLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.CreateDocument("application/octet-stream")
             ) { uri: Uri? ->
-                if (uri != null && inspectTargetEntry != null) {
-                    val entry = inspectTargetEntry!!
+                val entry = inspectTargetEntry
+                if (uri != null && entry != null) {
                     scope.launch {
                         val success = withContext(Dispatchers.IO) {
                             try {
-                                val bytes = if (!entry.localStagingPath.isNullOrBlank() && File(entry.localStagingPath).exists()) {
-                                    File(entry.localStagingPath).readBytes()
-                                } else {
-                                    Base64.decode(entry.contentBase64, Base64.DEFAULT)
-                                }
+                                val bytes = readEntryBytes(entry)
                                 context.contentResolver.openOutputStream(uri)?.use { os ->
                                     os.write(bytes)
                                 } != null
@@ -118,13 +193,9 @@ class StagingFilesActivity : ComponentActivity() {
                             try {
                                 context.contentResolver.openOutputStream(uri)?.use { os ->
                                     ZipOutputStream(os).use { zos ->
-                                        uploaderState.entries.forEach { entry ->
-                                            val bytes = if (!entry.localStagingPath.isNullOrBlank() && File(entry.localStagingPath).exists()) {
-                                                File(entry.localStagingPath).readBytes()
-                                            } else {
-                                                runCatching { Base64.decode(entry.contentBase64, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
-                                            }
-                                            zos.putNextEntry(ZipEntry(entry.path))
+                                        entries.forEach { entry ->
+                                            val bytes = readEntryBytes(entry)
+                                            zos.putNextEntry(ZipEntry(entry.path.trimStart('/')))
                                             zos.write(bytes)
                                             zos.closeEntry()
                                         }
@@ -135,7 +206,7 @@ class StagingFilesActivity : ComponentActivity() {
                             }
                         }
                         if (success) {
-                            toastController.showSuccess("Semua file staging berhasil diexport sebagai ZIP!")
+                            toastController.showSuccess("Semua file staging (${entries.size}) berhasil diexport sebagai ZIP!")
                         } else {
                             toastController.showError("Gagal export ZIP staging")
                         }
@@ -143,122 +214,239 @@ class StagingFilesActivity : ComponentActivity() {
                 }
             }
 
-            val entries = uploaderState.entries
-            val pathSegments = if (currentPath.isBlank()) emptyList() else currentPath.split('/').filter { it.isNotBlank() }
+            fun openEntryViewer(entry: FileEntry) {
+                val ext = entry.path.substringAfterLast('.', "").lowercase()
+                val isImage = ext in setOf("png", "jpg", "jpeg", "webp", "gif", "svg", "bmp")
+                val isMedia = ext in setOf("mp4", "mkv", "webm", "mp3", "wav", "ogg", "m4a", "aac")
+                if (isImage) {
+                    imagePreviewEntry = entry
+                } else if (isMedia) {
+                    mediaPreviewEntry = entry
+                } else {
+                    scope.launch {
+                        val bytes = withContext(Dispatchers.IO) { readEntryBytes(entry) }
+                        editTargetEntry = entry to bytes
+                    }
+                }
+            }
 
-            val filteredEntries = remember(entries, currentPath, searchQuery, categoryFilter, selectionFilter) {
+            val hasActiveFilter = searchQuery.isNotBlank() || categoryFilter != "ALL" || selectionFilter != "ALL"
+
+            val matchingEntries = remember(entries, searchQuery, categoryFilter, selectionFilter) {
                 val q = searchQuery.trim()
                 entries.filter { entry ->
-                    val cleanPath = entry.path.replace("\\", "/")
-                    val parentFolder = if (cleanPath.contains('/')) cleanPath.substringBeforeLast('/') else ""
-                    val inCurrentDir = parentFolder.equals(currentPath, ignoreCase = true) ||
-                        (currentPath.isBlank() && !cleanPath.contains('/')) ||
-                        cleanPath.startsWith("$currentPath/", ignoreCase = true)
-
-                    val ext = cleanPath.substringAfterLast('.', "").lowercase()
+                    val cleanPath = entry.path.replace("\\", "/").trimStart('/')
+                    val fileName = cleanPath.substringAfterLast('/')
+                    val ext = if (fileName.contains('.')) fileName.substringAfterLast('.', "").lowercase() else ""
                     val matchesCategory = when (categoryFilter) {
-                        "CODE" -> ext in setOf("kt", "java", "ts", "tsx", "js", "json", "yml", "yaml", "xml", "md", "gradle", "properties", "sh", "txt", "html", "css", "smali", "gitignore", "env") || !cleanPath.contains('.')
-                        "IMAGE" -> ext in setOf("png", "jpg", "jpeg", "webp", "gif", "svg", "bmp")
+                        "CODE" -> ext in setOf(
+                            "kt", "java", "ts", "tsx", "js", "jsx", "json", "yml", "yaml", "xml",
+                            "md", "gradle", "kts", "properties", "sh", "txt", "html", "css", "scss",
+                            "smali", "gitignore", "env", "pro", "toml", "py", "rb", "go", "rs", "c", "cpp", "h"
+                        ) || fileName.startsWith(".") || !fileName.contains('.')
+                        "IMAGE" -> ext in setOf("png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico")
                         "MEDIA" -> ext in setOf("mp4", "mkv", "webm", "mp3", "wav", "ogg", "m4a", "aac")
-                        "OTHER" -> ext in setOf("zip", "apk", "jar", "aab", "dex", "so", "bin", "pdf", "ttf")
+                        "OTHER" -> ext in setOf("zip", "apk", "jar", "aab", "dex", "so", "bin", "pdf", "ttf", "otf", "woff", "woff2")
                         else -> true
                     }
-
                     val matchesSelection = when (selectionFilter) {
                         "SELECTED" -> entry.isSelected
                         "UNSELECTED" -> !entry.isSelected
                         else -> true
                     }
-                    val matchesQuery = q.isEmpty() || entry.path.contains(q, ignoreCase = true)
-                    inCurrentDir && matchesCategory && matchesSelection && matchesQuery
+                    val matchesQuery = q.isEmpty() || cleanPath.contains(q, ignoreCase = true)
+                    matchesCategory && matchesSelection && matchesQuery
                 }
+            }
+
+            // Synthesize child folders and direct files for Active Directory view
+            val directoryFolders = remember(entries, currentPath, modifiedPaths, hasActiveFilter) {
+                if (hasActiveFilter) {
+                    emptyList()
+                } else {
+                    val prefix = if (currentPath.isBlank()) "" else "${currentPath.trim('/')}/"
+                    val grouped = linkedMapOf<String, MutableList<FileEntry>>()
+                    entries.forEach { entry ->
+                        val clean = entry.path.replace("\\", "/").trimStart('/')
+                        if (prefix.isEmpty() || clean.startsWith(prefix)) {
+                            val remainder = if (prefix.isEmpty()) clean else clean.removePrefix(prefix)
+                            if (remainder.contains('/')) {
+                                val childName = remainder.substringBefore('/')
+                                if (childName.isNotBlank()) {
+                                    grouped.getOrPut(childName) { mutableListOf() }.add(entry)
+                                }
+                            }
+                        }
+                    }
+                    grouped.entries.sortedBy { it.key.lowercase() }.map { (folderName, items) ->
+                        val fullFolder = if (currentPath.isBlank()) folderName else "$currentPath/$folderName"
+                        val selectedCount = items.count { it.isSelected }
+                        StagingFolderRow(
+                            fullPath = fullFolder,
+                            name = folderName,
+                            fileCount = items.size,
+                            selectedCount = selectedCount,
+                            totalBytes = items.sumOf { it.size },
+                            allSelected = items.isNotEmpty() && selectedCount == items.size,
+                            hasModified = items.any { it.path in modifiedPaths }
+                        )
+                    }
+                }
+            }
+
+            val directFilesInCurrentDir = remember(matchingEntries, currentPath, viewMode, hasActiveFilter) {
+                if (viewMode == VIEW_MODE_ALL || hasActiveFilter) {
+                    matchingEntries.sortedBy { it.path.lowercase() }
+                } else {
+                    val normCurrent = currentPath.trim('/')
+                    matchingEntries.filter { entry ->
+                        val clean = entry.path.replace("\\", "/").trimStart('/')
+                        val parent = if (clean.contains('/')) clean.substringBeforeLast('/') else ""
+                        parent == normCurrent
+                    }.sortedBy { it.path.substringAfterLast('/').lowercase() }
+                }
+            }
+
+            // Collect all unique folder paths in project for Tree Expand All & Kerangka Direktori
+            val allFolderPaths = remember(matchingEntries) {
+                val set = sortedSetOf<String>()
+                matchingEntries.forEach { entry ->
+                    val parts = entry.path.replace("\\", "/").trimStart('/').split('/')
+                    var acc = ""
+                    for (i in 0 until parts.size - 1) {
+                        acc = if (acc.isEmpty()) parts[i] else "$acc/${parts[i]}"
+                        set.add(acc)
+                    }
+                }
+                set.toSet()
+            }
+
+            val treeNodes = remember(matchingEntries, expandedTreeFolders, viewMode) {
+                if (viewMode != VIEW_MODE_TREE) emptyList()
+                else buildDirectoryTreeNodes(matchingEntries, expandedTreeFolders)
             }
 
             val chosenCount = entries.count { it.isSelected }
             val chosenBytes = entries.filter { it.isSelected }.sumOf { it.size }
+            val totalAllBytes = entries.sumOf { it.size }
+            val pathSegments = if (currentPath.isBlank()) emptyList() else currentPath.split('/').filter { it.isNotBlank() }
 
             CompositionLocalProvider(LocalToastController provides toastController) {
-                XIYUUploaderTheme {
+                XIYUUploaderTheme(themeSettings = appConfig.themeSettings) {
+                    val palette = LocalKruzenPalette.current
+                    val tokens = LocalKruzenUiTokens.current
+
                     Surface(
                         modifier = Modifier.fillMaxSize(),
-                        color = MaterialTheme.colorScheme.background
+                        color = palette.cream
                     ) {
                         Box(modifier = Modifier.fillMaxSize()) {
                             Scaffold(
+                                containerColor = palette.cream,
                                 topBar = {
                                     Surface(
-                                        color = BrandDark,
+                                        color = palette.dark,
                                         tonalElevation = 4.dp
                                     ) {
-                                        Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .statusBarsPadding()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                        ) {
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.SpaceBetween
                                             ) {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
                                                     IconButton(onClick = { finish() }) {
-                                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Kembali", tint = BrandCream)
+                                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Kembali", tint = palette.cream)
                                                     }
-                                                    Spacer(modifier = Modifier.width(4.dp))
                                                     Column {
                                                         Text(
                                                             text = "FILE MANAGER & STAGING WORKSPACE",
                                                             fontSize = 10.sp,
                                                             fontWeight = FontWeight.Bold,
-                                                            color = BrandAccent,
-                                                            letterSpacing = 1.2.sp
+                                                            color = palette.accent,
+                                                            letterSpacing = 1.1.sp
                                                         )
                                                         Text(
-                                                            text = "SQLite Unrestricted Staging ⚡",
-                                                            fontSize = 16.sp,
+                                                            text = "SQLite Unrestricted Staging (${entries.size} file)",
+                                                            fontSize = 15.sp,
                                                             fontWeight = FontWeight.Bold,
-                                                            color = BrandCream
+                                                            color = palette.cream,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
                                                         )
                                                     }
                                                 }
 
-                                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                    IconButton(onClick = { exportAllZipLauncher.launch("kruzen_staging_${System.currentTimeMillis()}.zip") }) {
-                                                        Icon(Icons.Default.Archive, contentDescription = "Export All ZIP", tint = BrandCream)
+                                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                    IconButton(
+                                                        onClick = {
+                                                            if (entries.isEmpty()) {
+                                                                toastController.showError("Staging kosong")
+                                                            } else {
+                                                                exportAllZipLauncher.launch("kruzen_staging_${System.currentTimeMillis()}.zip")
+                                                            }
+                                                        }
+                                                    ) {
+                                                        Icon(Icons.Default.Archive, contentDescription = "Export All ZIP", tint = palette.cream)
                                                     }
                                                     IconButton(onClick = { showNewFolderDialog = true }) {
-                                                        Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder", tint = BrandCream)
+                                                        Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder", tint = palette.cream)
                                                     }
                                                     IconButton(onClick = { showNewFileDialog = true }) {
-                                                        Icon(Icons.Default.NoteAdd, contentDescription = "New File", tint = BrandCream)
+                                                        Icon(Icons.Default.NoteAdd, contentDescription = "New File", tint = palette.cream)
                                                     }
                                                 }
                                             }
 
-                                            Spacer(modifier = Modifier.height(8.dp))
-
-                                            // Breadcrumb bar
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .horizontalScroll(rememberScrollState())
-                                                    .background(BrandCream.copy(alpha = 0.1f), RoundedCornerShape(8.dp))
-                                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                TextButton(
-                                                    onClick = { currentPath = "" },
-                                                    contentPadding = PaddingValues(4.dp)
+                                            // Breadcrumb bar (only shown in Per Direktori mode)
+                                            if (viewMode == VIEW_MODE_DIR) {
+                                                Spacer(modifier = Modifier.height(6.dp))
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .horizontalScroll(rememberScrollState())
+                                                        .background(palette.cream.copy(alpha = 0.1f), RoundedCornerShape(8.dp))
+                                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                                                 ) {
-                                                    Text("root", fontSize = 11.sp, color = if (currentPath.isBlank()) BrandAccent else BrandCream)
-                                                }
-                                                var accum = ""
-                                                pathSegments.forEach { seg ->
-                                                    accum = if (accum.isBlank()) seg else "$accum/$seg"
-                                                    val target = accum
-                                                    Text(">", fontSize = 11.sp, color = BrandCream.copy(alpha = 0.5f))
                                                     TextButton(
-                                                        onClick = { currentPath = target },
-                                                        contentPadding = PaddingValues(4.dp)
+                                                        onClick = { currentPath = "" },
+                                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                                        modifier = Modifier.height(28.dp)
                                                     ) {
-                                                        Text(seg, fontSize = 11.sp, color = if (currentPath == target) BrandAccent else BrandCream)
+                                                        Text(
+                                                            "root",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (currentPath.isBlank()) palette.accent else palette.cream
+                                                        )
+                                                    }
+                                                    var accum = ""
+                                                    pathSegments.forEach { seg ->
+                                                        accum = if (accum.isBlank()) seg else "$accum/$seg"
+                                                        val target = accum
+                                                        Text("/", fontSize = 11.sp, color = palette.cream.copy(alpha = 0.5f))
+                                                        TextButton(
+                                                            onClick = { currentPath = target },
+                                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                                            modifier = Modifier.height(28.dp)
+                                                        ) {
+                                                            Text(
+                                                                seg,
+                                                                fontSize = 11.sp,
+                                                                fontWeight = if (currentPath == target) FontWeight.Bold else FontWeight.Normal,
+                                                                color = if (currentPath == target) palette.accent else palette.cream
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }
@@ -267,7 +455,7 @@ class StagingFilesActivity : ComponentActivity() {
                                 },
                                 bottomBar = {
                                     Surface(
-                                        color = BrandDark,
+                                        color = palette.dark,
                                         tonalElevation = 8.dp,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
@@ -279,22 +467,28 @@ class StagingFilesActivity : ComponentActivity() {
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
-                                            Column {
+                                            Column(modifier = Modifier.weight(1f)) {
                                                 Text(
                                                     text = "$chosenCount file terpilih (${ZipExtractor.formatSize(chosenBytes)})",
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = BrandCream
+                                                    color = palette.cream
                                                 )
-                                                ThinHighlightText("Total staged: ${entries.size} berkas tanpa filter", color = BrandCream.copy(alpha = 0.7f))
+                                                ThinHighlightText(
+                                                    text = "Total staged: ${entries.size} berkas (${ZipExtractor.formatSize(totalAllBytes)})",
+                                                    color = palette.cream.copy(alpha = 0.72f)
+                                                )
                                             }
+
+                                            Spacer(modifier = Modifier.width(8.dp))
 
                                             Button(
                                                 onClick = {
-                                                    toastController.showSuccess("Staging diterapkan ke Uploader!")
+                                                    appViewModel.reloadStagedFilesFromDb()
+                                                    toastController.showSuccess("Staging disinkronkan ke Uploader ($chosenCount file siap push)")
                                                     finish()
                                                 },
-                                                colors = ButtonDefaults.buttonColors(containerColor = BrandAccent, contentColor = BrandDark),
+                                                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.dark),
                                                 shape = RoundedCornerShape(16.dp),
                                                 modifier = Modifier.testTag("apply_and_return_btn")
                                             ) {
@@ -306,12 +500,36 @@ class StagingFilesActivity : ComponentActivity() {
                                     }
                                 },
                                 floatingActionButton = {
-                                    FloatingActionButton(
-                                        onClick = { showNewFileDialog = true },
-                                        containerColor = BrandAccent,
-                                        contentColor = BrandDark
-                                    ) {
-                                        Icon(Icons.Default.Add, contentDescription = "Tambah")
+                                    Box {
+                                        FloatingActionButton(
+                                            onClick = { showFabMenu = true },
+                                            containerColor = palette.accent,
+                                            contentColor = palette.dark,
+                                            modifier = Modifier.testTag("staging_fab_btn")
+                                        ) {
+                                            Icon(Icons.Default.Add, contentDescription = "Buat File atau Folder")
+                                        }
+                                        DropdownMenu(
+                                            expanded = showFabMenu,
+                                            onDismissRequest = { showFabMenu = false }
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Buat Berkas Baru") },
+                                                leadingIcon = { Icon(Icons.Default.NoteAdd, null) },
+                                                onClick = {
+                                                    showFabMenu = false
+                                                    showNewFileDialog = true
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Buat Folder Baru") },
+                                                leadingIcon = { Icon(Icons.Default.CreateNewFolder, null) },
+                                                onClick = {
+                                                    showFabMenu = false
+                                                    showNewFolderDialog = true
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             ) { innerPadding ->
@@ -319,14 +537,45 @@ class StagingFilesActivity : ComponentActivity() {
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .padding(innerPadding)
-                                        .background(BrandCream)
-                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                        .background(palette.cream)
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    // Search & Quick Select bar
+                                    // View Mode Switcher: Per Direktori | Kerangka Direktori | Semua Berkas
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        listOf(
+                                            Triple(VIEW_MODE_DIR, "Per Direktori", Icons.Default.FolderOpen),
+                                            Triple(VIEW_MODE_TREE, "Kerangka Direktori", Icons.Default.AccountTree),
+                                            Triple(VIEW_MODE_ALL, "Semua Berkas (${entries.size})", Icons.Default.ViewList)
+                                        ).forEach { (modeKey, modeLabel, modeIcon) ->
+                                            FilterChip(
+                                                selected = viewMode == modeKey,
+                                                onClick = { viewMode = modeKey },
+                                                leadingIcon = {
+                                                    Icon(modeIcon, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                },
+                                                label = { Text(modeLabel, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = palette.dark,
+                                                    selectedLabelColor = palette.cream,
+                                                    selectedLeadingIconColor = palette.accent
+                                                ),
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.testTag("staging_mode_$modeKey")
+                                            )
+                                        }
+                                    }
+
+                                    // Search & Quick Select / Deselect / Delete Selected Bar
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         OutlinedTextField(
@@ -335,36 +584,37 @@ class StagingFilesActivity : ComponentActivity() {
                                             placeholder = { Text("🔍 Cari file (.env, .gitignore, src/)...", fontSize = 11.sp) },
                                             singleLine = true,
                                             shape = RoundedCornerShape(12.dp),
+                                            trailingIcon = {
+                                                if (searchQuery.isNotEmpty()) {
+                                                    IconButton(onClick = { searchQuery = "" }) {
+                                                        Icon(Icons.Default.Clear, contentDescription = "Bersihkan cari", modifier = Modifier.size(16.dp))
+                                                    }
+                                                }
+                                            },
                                             modifier = Modifier.weight(1f)
                                         )
 
-                                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            TextButton(
-                                                onClick = {
-                                                    appViewModel.updateUploader { cur ->
-                                                        cur.copy(entries = cur.entries.map { it.copy(isSelected = true) })
-                                                    }
-                                                    toastController.showSuccess("Semua file dipilih")
-                                                },
-                                                contentPadding = PaddingValues(4.dp)
-                                            ) {
-                                                Text("Semua", fontSize = 10.sp, color = BrandRose)
-                                            }
-                                            TextButton(
-                                                onClick = {
-                                                    appViewModel.updateUploader { cur ->
-                                                        cur.copy(entries = cur.entries.map { it.copy(isSelected = false) })
-                                                    }
-                                                    toastController.showSuccess("Pilihan dibersihkan")
-                                                },
-                                                contentPadding = PaddingValues(4.dp)
-                                            ) {
-                                                Text("Batal", fontSize = 10.sp, color = BrandTextMuted)
-                                            }
+                                        TextButton(
+                                            onClick = {
+                                                appViewModel.setAllStagedSelected(true)
+                                                toastController.showSuccess("Semua ${entries.size} file dipilih")
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Semua", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.rose)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                appViewModel.setAllStagedSelected(false)
+                                                toastController.showSuccess("Pilihan dibersihkan")
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Batal", fontSize = 10.5.sp, color = palette.textMuted)
                                         }
                                     }
 
-                                    // Category Filter Chips
+                                    // Category & Selection Filter Chips in compact scrollable row
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -382,18 +632,10 @@ class StagingFilesActivity : ComponentActivity() {
                                                 selected = categoryFilter == k,
                                                 onClick = { categoryFilter = k },
                                                 label = { Text(lbl, fontSize = 10.sp) },
-                                                shape = RoundedCornerShape(12.dp)
+                                                shape = RoundedCornerShape(10.dp)
                                             )
                                         }
-                                    }
-
-                                    // Selection Status Filter Chips
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
+                                        VerticalDivider(modifier = Modifier.height(28.dp).align(Alignment.CenterVertically))
                                         listOf(
                                             "ALL" to "Status: Semua",
                                             "SELECTED" to "Terpilih ($chosenCount)",
@@ -403,24 +645,76 @@ class StagingFilesActivity : ComponentActivity() {
                                                 selected = selectionFilter == k,
                                                 onClick = { selectionFilter = k },
                                                 label = { Text(lbl, fontSize = 10.sp) },
-                                                shape = RoundedCornerShape(12.dp)
+                                                shape = RoundedCornerShape(10.dp)
                                             )
                                         }
                                     }
 
-                                    // File List
-                                    if (filteredEntries.isEmpty()) {
+                                    // Tree Expand/Collapse bar when in Kerangka Direktori mode
+                                    if (viewMode == VIEW_MODE_TREE && entries.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            ThinHighlightText(
+                                                text = "Kerangka: ${allFolderPaths.size} folder · ${matchingEntries.size} berkas",
+                                                color = palette.textMuted
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                TextButton(
+                                                    onClick = { expandedTreeFolders = allFolderPaths },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                                    modifier = Modifier.height(28.dp)
+                                                ) {
+                                                    Text("Buka Semua", fontSize = 10.sp, color = palette.rose, fontWeight = FontWeight.SemiBold)
+                                                }
+                                                TextButton(
+                                                    onClick = { expandedTreeFolders = emptySet() },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                                    modifier = Modifier.height(28.dp)
+                                                ) {
+                                                    Text("Tutup Semua", fontSize = 10.sp, color = palette.textMuted)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Main Content List
+                                    val isEmptyCurrentView = when (viewMode) {
+                                        VIEW_MODE_TREE -> treeNodes.isEmpty()
+                                        VIEW_MODE_ALL -> directFilesInCurrentDir.isEmpty()
+                                        else -> directoryFolders.isEmpty() && directFilesInCurrentDir.isEmpty()
+                                    }
+
+                                    if (entries.isEmpty()) {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .weight(1f),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = BrandRose, modifier = Modifier.size(48.dp))
-                                                Spacer(modifier = Modifier.height(8.dp))
-                                                Text("Tidak ada berkas yang cocok.", fontWeight = FontWeight.Medium, color = BrandDark)
-                                                ThinHighlightText("Semua file (.env, .gitignore, dsb) akan tampil di sini tanpa filter.")
+                                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = palette.rose, modifier = Modifier.size(48.dp))
+                                                Text("Belum ada berkas di Staging.", fontWeight = FontWeight.Bold, color = palette.dark)
+                                                ThinHighlightText("Pilih ZIP/Folder di Uploader atau ketuk tombol + untuk membuat berkas baru.")
+                                            }
+                                        }
+                                    } else if (isEmptyCurrentView) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .weight(1f),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Icon(Icons.Default.SearchOff, contentDescription = null, tint = palette.rose, modifier = Modifier.size(44.dp))
+                                                Text("Tidak ada berkas yang cocok pada filter ini.", fontWeight = FontWeight.Medium, color = palette.dark)
+                                                if (currentPath.isNotBlank() && viewMode == VIEW_MODE_DIR) {
+                                                    OutlinedButton(onClick = { currentPath = "" }) {
+                                                        Text("Kembali ke root", fontSize = 11.sp)
+                                                    }
+                                                }
                                             }
                                         }
                                     } else {
@@ -428,223 +722,311 @@ class StagingFilesActivity : ComponentActivity() {
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .weight(1f),
+                                            contentPadding = PaddingValues(bottom = 88.dp),
                                             verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            items(filteredEntries, key = { it.path }) { entry ->
-                                                val ext = entry.path.substringAfterLast('.', "").lowercase()
-                                                val isImage = ext in setOf("png", "jpg", "jpeg", "webp", "gif", "svg", "bmp")
-                                                val isMedia = ext in setOf("mp4", "mkv", "webm", "mp3", "wav", "ogg", "m4a")
-                                                val isArchive = ext in setOf("zip", "apk", "jar", "aab", "dex", "so", "bin")
-                                                val isModified = entry.path in modifiedPaths
-
-                                                Surface(
-                                                    shape = RoundedCornerShape(12.dp),
-                                                    color = BrandCardBg,
-                                                    border = BorderStroke(0.75.dp, BrandBorder),
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clickable {
-                                                            scope.launch {
-                                                                val bytes = withContext(Dispatchers.IO) {
-                                                                    if (!entry.localStagingPath.isNullOrBlank() && File(entry.localStagingPath).exists()) {
-                                                                        File(entry.localStagingPath).readBytes()
-                                                                    } else {
-                                                                        runCatching { Base64.decode(entry.contentBase64, Base64.DEFAULT) }.getOrDefault(entry.contentBase64.toByteArray())
+                                            if (viewMode == VIEW_MODE_TREE) {
+                                                items(treeNodes, key = { it.key }) { node ->
+                                                    when (node) {
+                                                        is StagingTreeNode.FolderNode -> {
+                                                            Surface(
+                                                                shape = RoundedCornerShape(12.dp),
+                                                                color = palette.cardBg,
+                                                                border = BorderStroke(0.75.dp, palette.border),
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .padding(start = (node.depth * 14).dp)
+                                                                    .clickable {
+                                                                        expandedTreeFolders = if (node.isExpanded) {
+                                                                            expandedTreeFolders - node.fullPath
+                                                                        } else {
+                                                                            expandedTreeFolders + node.fullPath
+                                                                        }
                                                                     }
-                                                                }
-                                                                if (isImage) {
-                                                                    imagePreviewEntry = entry
-                                                                } else if (isMedia) {
-                                                                    mediaPreviewEntry = entry
-                                                                } else {
-                                                                    editTargetEntry = entry to bytes
+                                                            ) {
+                                                                Row(
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                                    verticalAlignment = Alignment.CenterVertically
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = if (node.isExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                                                                        contentDescription = null,
+                                                                        tint = palette.dark,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                                    Checkbox(
+                                                                        checked = node.allSelected,
+                                                                        onCheckedChange = { checked ->
+                                                                            appViewModel.toggleStagedFolderSelection(node.fullPath, checked)
+                                                                        },
+                                                                        modifier = Modifier.size(22.dp)
+                                                                    )
+                                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                                    Icon(Icons.Default.Folder, contentDescription = null, tint = palette.rose, modifier = Modifier.size(18.dp))
+                                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                                    Column(modifier = Modifier.weight(1f)) {
+                                                                        Text(
+                                                                            text = "${node.name}/",
+                                                                            fontFamily = FontFamily.Monospace,
+                                                                            fontSize = 12.sp,
+                                                                            fontWeight = FontWeight.Bold,
+                                                                            color = palette.dark,
+                                                                            maxLines = 1,
+                                                                            overflow = TextOverflow.Ellipsis
+                                                                        )
+                                                                        ThinHighlightText("${node.selectedCount}/${node.fileCount} file · ${ZipExtractor.formatSize(node.totalBytes)}")
+                                                                    }
                                                                 }
                                                             }
                                                         }
-                                                ) {
-                                                    Row(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                                        verticalAlignment = Alignment.CenterVertically
-                                                    ) {
-                                                        Checkbox(
-                                                            checked = entry.isSelected,
-                                                            onCheckedChange = { checked ->
-                                                                appViewModel.toggleStagedEntrySelection(entry.path, checked)
-                                                            },
-                                                            modifier = Modifier.size(24.dp)
-                                                        )
-                                                        Spacer(modifier = Modifier.width(8.dp))
-
-                                                        Icon(
-                                                            imageVector = when {
-                                                                isImage -> Icons.Default.Image
-                                                                isMedia -> Icons.Default.PlayCircle
-                                                                isArchive -> Icons.Default.Archive
-                                                                else -> Icons.Default.Code
-                                                            },
-                                                            contentDescription = null,
-                                                            tint = BrandRose,
-                                                            modifier = Modifier.size(20.dp)
-                                                        )
-                                                        Spacer(modifier = Modifier.width(8.dp))
-
-                                                        Column(modifier = Modifier.weight(1f)) {
-                                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                                Text(
-                                                                    text = entry.path.substringAfterLast('/'),
-                                                                    fontFamily = FontFamily.Monospace,
-                                                                    fontSize = 12.sp,
-                                                                    fontWeight = FontWeight.Bold,
-                                                                    color = BrandDark,
-                                                                    maxLines = 1,
-                                                                    overflow = TextOverflow.Ellipsis,
-                                                                    modifier = Modifier.weight(1f, fill = false)
-                                                                )
-                                                                if (isModified) {
-                                                                    Surface(
-                                                                        color = BrandAccent.copy(alpha = 0.2f),
-                                                                        shape = RoundedCornerShape(4.dp)
-                                                                    ) {
-                                                                        Text(
-                                                                            text = "Modified",
-                                                                            fontSize = 9.sp,
-                                                                            fontWeight = FontWeight.Bold,
-                                                                            color = BrandDark,
-                                                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                                                                        )
+                                                        is StagingTreeNode.FileNode -> {
+                                                            StagingFileItemCard(
+                                                                entry = node.entry,
+                                                                titleOverride = node.displayName,
+                                                                indentDp = node.depth * 14,
+                                                                isModified = node.entry.path in modifiedPaths,
+                                                                palette = palette,
+                                                                onToggleSelect = { checked ->
+                                                                    appViewModel.toggleStagedEntrySelection(node.entry.path, checked)
+                                                                },
+                                                                onOpenDefault = { openEntryViewer(node.entry) },
+                                                                onOpenCodeEditor = {
+                                                                    scope.launch {
+                                                                        val bytes = withContext(Dispatchers.IO) { readEntryBytes(node.entry) }
+                                                                        editTargetEntry = node.entry to bytes
                                                                     }
+                                                                },
+                                                                onOpenImagePreview = { imagePreviewEntry = node.entry },
+                                                                onOpenMediaPreview = { mediaPreviewEntry = node.entry },
+                                                                onInspect = { inspectTargetEntry = node.entry },
+                                                                onExport = {
+                                                                    inspectTargetEntry = node.entry
+                                                                    exportSingleFileLauncher.launch(node.entry.path.substringAfterLast('/'))
+                                                                },
+                                                                onRename = { itemToRename = node.entry },
+                                                                onCopyTo = { itemToCopy = node.entry },
+                                                                onMoveTo = { itemToMove = node.entry },
+                                                                onDuplicate = {
+                                                                    val newPath = "${node.entry.path}_copy"
+                                                                    val cloned = node.entry.copy(path = newPath, rawRelativePath = newPath)
+                                                                    appViewModel.applyStagedEntriesMerge(listOf(cloned), replaceConflicts = true, markAsModified = true)
+                                                                    toastController.showSuccess("Berkas diduplikasi menjadi $newPath")
+                                                                },
+                                                                onDelete = {
+                                                                    appViewModel.deleteStagedPath(node.entry.path)
+                                                                    toastController.showSuccess("${node.entry.path} dihapus dari staging")
                                                                 }
-                                                            }
-                                                            ThinHighlightText(
-                                                                text = "${entry.path} · ${ZipExtractor.formatSize(entry.size)}",
-                                                                color = BrandTextMuted
                                                             )
                                                         }
-
-                                                        var menuExpanded by remember { mutableStateOf(false) }
-                                                        Box {
-                                                            IconButton(
-                                                                onClick = { menuExpanded = true },
-                                                                modifier = Modifier.size(32.dp)
+                                                    }
+                                                }
+                                            } else {
+                                                // Parent ".." row when inside subfolder in DIR mode
+                                                if (viewMode == VIEW_MODE_DIR && !hasActiveFilter && currentPath.isNotBlank()) {
+                                                    item(key = "parent_up_dir") {
+                                                        val parent = if (currentPath.contains('/')) currentPath.substringBeforeLast('/') else ""
+                                                        Surface(
+                                                            shape = RoundedCornerShape(12.dp),
+                                                            color = palette.dark.copy(alpha = 0.06f),
+                                                            border = BorderStroke(0.75.dp, palette.border),
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .clickable { currentPath = parent }
+                                                        ) {
+                                                            Row(
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                                verticalAlignment = Alignment.CenterVertically
                                                             ) {
-                                                                Icon(Icons.Default.MoreVert, contentDescription = "Menu", tint = BrandDark, modifier = Modifier.size(18.dp))
-                                                            }
-                                                            DropdownMenu(
-                                                                expanded = menuExpanded,
-                                                                onDismissRequest = { menuExpanded = false }
-                                                            ) {
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Buka di Universal Editor/Viewer") },
-                                                                    leadingIcon = { Icon(Icons.Default.Edit, null) },
-                                                                    onClick = {
-                                                                        menuExpanded = false
-                                                                        scope.launch {
-                                                                            val bytes = withContext(Dispatchers.IO) {
-                                                                                if (!entry.localStagingPath.isNullOrBlank() && File(entry.localStagingPath).exists()) {
-                                                                                    File(entry.localStagingPath).readBytes()
-                                                                                } else {
-                                                                                    runCatching { Base64.decode(entry.contentBase64, Base64.DEFAULT) }.getOrDefault(entry.contentBase64.toByteArray())
-                                                                                }
-                                                                            }
-                                                                            editTargetEntry = entry to bytes
-                                                                        }
-                                                                    }
-                                                                )
-                                                                if (isImage) {
-                                                                    DropdownMenuItem(
-                                                                        text = { Text("Pratinjau Gambar") },
-                                                                        leadingIcon = { Icon(Icons.Default.Image, null) },
-                                                                        onClick = {
-                                                                            menuExpanded = false
-                                                                            imagePreviewEntry = entry
-                                                                        }
-                                                                    )
-                                                                }
-                                                                if (isMedia) {
-                                                                    DropdownMenuItem(
-                                                                        text = { Text("Putar Media Audio/Video") },
-                                                                        leadingIcon = { Icon(Icons.Default.PlayArrow, null) },
-                                                                        onClick = {
-                                                                            menuExpanded = false
-                                                                            mediaPreviewEntry = entry
-                                                                        }
-                                                                    )
-                                                                }
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Info & Inspektur Arsip/Biner") },
-                                                                    leadingIcon = { Icon(Icons.Default.Info, null) },
-                                                                    onClick = {
-                                                                        menuExpanded = false
-                                                                        inspectTargetEntry = entry
-                                                                    }
-                                                                )
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Export ke Perangkat") },
-                                                                    leadingIcon = { Icon(Icons.Default.SaveAlt, null) },
-                                                                    onClick = {
-                                                                        menuExpanded = false
-                                                                        inspectTargetEntry = entry
-                                                                        exportSingleFileLauncher.launch(entry.path.substringAfterLast('/'))
-                                                                    }
-                                                                )
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Ubah Nama (Rename)") },
-                                                                    leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null) },
-                                                                    onClick = {
-                                                                        menuExpanded = false
-                                                                        itemToRename = entry
-                                                                    }
-                                                                )
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Salin ke Folder") },
-                                                                    leadingIcon = { Icon(Icons.Default.FileCopy, null) },
-                                                                    onClick = {
-                                                                        menuExpanded = false
-                                                                        itemToCopy = entry
-                                                                    }
-                                                                )
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Pindahkan ke Folder") },
-                                                                    leadingIcon = { Icon(Icons.Default.DriveFileMove, null) },
-                                                                    onClick = {
-                                                                        menuExpanded = false
-                                                                        itemToMove = entry
-                                                                    }
-                                                                )
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Duplikat") },
-                                                                    leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
-                                                                    onClick = {
-                                                                        menuExpanded = false
-                                                                        val newPath = "${entry.path}_copy"
-                                                                        val cloned = entry.copy(path = newPath, rawRelativePath = newPath)
-                                                                        appViewModel.applyStagedEntriesMerge(listOf(cloned), replaceConflicts = true)
-                                                                        toastController.showSuccess("Berkas diduplikasi menjadi $newPath")
-                                                                    }
-                                                                )
-                                                                HorizontalDivider()
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Hapus Berkas", color = MaterialTheme.colorScheme.error) },
-                                                                    leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) },
-                                                                    onClick = {
-                                                                        menuExpanded = false
-                                                                        appViewModel.updateUploader { cur ->
-                                                                            cur.copy(entries = cur.entries.filterNot { it.path == entry.path })
-                                                                        }
-                                                                        toastController.showSuccess("${entry.path} dihapus dari staging")
-                                                                    }
+                                                                Icon(Icons.Default.DriveFolderUpload, contentDescription = null, tint = palette.dark, modifier = Modifier.size(18.dp))
+                                                                Spacer(modifier = Modifier.width(10.dp))
+                                                                Text(
+                                                                    text = ".. (Kembali ke ${if (parent.isBlank()) "root" else parent})",
+                                                                    fontFamily = FontFamily.Monospace,
+                                                                    fontSize = 12.sp,
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                    color = palette.dark
                                                                 )
                                                             }
                                                         }
                                                     }
+                                                }
+
+                                                // Folder cards inside active directory
+                                                if (viewMode == VIEW_MODE_DIR && directoryFolders.isNotEmpty()) {
+                                                    items(directoryFolders, key = { "dir_${it.fullPath}" }) { folder ->
+                                                        Surface(
+                                                            shape = RoundedCornerShape(12.dp),
+                                                            color = palette.cardBg,
+                                                            border = BorderStroke(0.9.dp, palette.border),
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .clickable { currentPath = folder.fullPath }
+                                                                .testTag("staging_folder_${folder.fullPath}")
+                                                        ) {
+                                                            Row(
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                                verticalAlignment = Alignment.CenterVertically
+                                                            ) {
+                                                                Checkbox(
+                                                                    checked = folder.allSelected,
+                                                                    onCheckedChange = { checked ->
+                                                                        appViewModel.toggleStagedFolderSelection(folder.fullPath, checked)
+                                                                    },
+                                                                    modifier = Modifier.size(24.dp)
+                                                                )
+                                                                Spacer(modifier = Modifier.width(8.dp))
+                                                                Icon(Icons.Default.Folder, contentDescription = null, tint = palette.rose, modifier = Modifier.size(22.dp))
+                                                                Spacer(modifier = Modifier.width(10.dp))
+                                                                Column(modifier = Modifier.weight(1f)) {
+                                                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                                        Text(
+                                                                            text = "${folder.name}/",
+                                                                            fontFamily = FontFamily.Monospace,
+                                                                            fontSize = 13.sp,
+                                                                            fontWeight = FontWeight.Bold,
+                                                                            color = palette.dark,
+                                                                            maxLines = 1,
+                                                                            overflow = TextOverflow.Ellipsis
+                                                                        )
+                                                                        if (folder.hasModified) {
+                                                                            ThinHighlightBadge("Modified")
+                                                                        }
+                                                                    }
+                                                                    ThinHighlightText(
+                                                                        text = "${folder.selectedCount}/${folder.fileCount} file terpilih · ${ZipExtractor.formatSize(folder.totalBytes)}",
+                                                                        color = palette.textMuted
+                                                                    )
+                                                                }
+                                                                var fMenu by remember { mutableStateOf(false) }
+                                                                Box {
+                                                                    IconButton(onClick = { fMenu = true }, modifier = Modifier.size(32.dp)) {
+                                                                        Icon(Icons.Default.MoreVert, contentDescription = "Menu Folder", tint = palette.dark, modifier = Modifier.size(18.dp))
+                                                                    }
+                                                                    DropdownMenu(expanded = fMenu, onDismissRequest = { fMenu = false }) {
+                                                                        DropdownMenuItem(
+                                                                            text = { Text("Buka Folder") },
+                                                                            leadingIcon = { Icon(Icons.Default.FolderOpen, null) },
+                                                                            onClick = {
+                                                                                fMenu = false
+                                                                                currentPath = folder.fullPath
+                                                                            }
+                                                                        )
+                                                                        DropdownMenuItem(
+                                                                            text = { Text("Pilih Semua di Folder") },
+                                                                            leadingIcon = { Icon(Icons.Default.CheckBox, null) },
+                                                                            onClick = {
+                                                                                fMenu = false
+                                                                                appViewModel.toggleStagedFolderSelection(folder.fullPath, true)
+                                                                            }
+                                                                        )
+                                                                        DropdownMenuItem(
+                                                                            text = { Text("Batalkan Pilihan Folder") },
+                                                                            leadingIcon = { Icon(Icons.Default.CheckBoxOutlineBlank, null) },
+                                                                            onClick = {
+                                                                                fMenu = false
+                                                                                appViewModel.toggleStagedFolderSelection(folder.fullPath, false)
+                                                                            }
+                                                                        )
+                                                                        HorizontalDivider()
+                                                                        DropdownMenuItem(
+                                                                            text = { Text("Hapus Folder", color = MaterialTheme.colorScheme.error) },
+                                                                            leadingIcon = { Icon(Icons.Default.DeleteSweep, null, tint = MaterialTheme.colorScheme.error) },
+                                                                            onClick = {
+                                                                                fMenu = false
+                                                                                folderToDelete = folder
+                                                                            }
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                // Direct files (or all matching files in ALL / Search mode)
+                                                items(directFilesInCurrentDir, key = { "file_${it.path}" }) { entry ->
+                                                    StagingFileItemCard(
+                                                        entry = entry,
+                                                        titleOverride = if (viewMode == VIEW_MODE_ALL || hasActiveFilter) entry.path else entry.path.substringAfterLast('/'),
+                                                        indentDp = 0,
+                                                        isModified = entry.path in modifiedPaths,
+                                                        palette = palette,
+                                                        onToggleSelect = { checked ->
+                                                            appViewModel.toggleStagedEntrySelection(entry.path, checked)
+                                                        },
+                                                        onOpenDefault = { openEntryViewer(entry) },
+                                                        onOpenCodeEditor = {
+                                                            scope.launch {
+                                                                val bytes = withContext(Dispatchers.IO) { readEntryBytes(entry) }
+                                                                editTargetEntry = entry to bytes
+                                                            }
+                                                        },
+                                                        onOpenImagePreview = { imagePreviewEntry = entry },
+                                                        onOpenMediaPreview = { mediaPreviewEntry = entry },
+                                                        onInspect = { inspectTargetEntry = entry },
+                                                        onExport = {
+                                                            inspectTargetEntry = entry
+                                                            exportSingleFileLauncher.launch(entry.path.substringAfterLast('/'))
+                                                        },
+                                                        onRename = { itemToRename = entry },
+                                                        onCopyTo = { itemToCopy = entry },
+                                                        onMoveTo = { itemToMove = entry },
+                                                        onDuplicate = {
+                                                            val newPath = "${entry.path}_copy"
+                                                            val cloned = entry.copy(path = newPath, rawRelativePath = newPath)
+                                                            appViewModel.applyStagedEntriesMerge(listOf(cloned), replaceConflicts = true, markAsModified = true)
+                                                            toastController.showSuccess("Berkas diduplikasi menjadi $newPath")
+                                                        },
+                                                        onDelete = {
+                                                            appViewModel.deleteStagedPath(entry.path)
+                                                            toastController.showSuccess("${entry.path} dihapus dari staging")
+                                                        }
+                                                    )
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
+                        }
+
+                        // Confirm Delete Folder
+                        if (folderToDelete != null) {
+                            val targetFolder = folderToDelete!!
+                            AlertDialog(
+                                onDismissRequest = { folderToDelete = null },
+                                title = { Text("Hapus Folder dari Staging?", fontWeight = FontWeight.Bold) },
+                                text = {
+                                    Text("Seluruh ${targetFolder.fileCount} berkas di dalam '${targetFolder.fullPath}/' akan dihapus dari staging.")
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            val prefix = "${targetFolder.fullPath}/"
+                                            val remaining = entries.filterNot {
+                                                val clean = it.path.replace("\\", "/").trimStart('/')
+                                                clean.startsWith(prefix) || clean == targetFolder.fullPath
+                                            }
+                                            appViewModel.repository.dbHelper.replaceAllStagedFiles(remaining)
+                                            folderToDelete = null
+                                            toastController.showSuccess("Folder ${targetFolder.fullPath}/ dihapus")
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                                    ) {
+                                        Text("Hapus")
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { folderToDelete = null }) { Text("Batal") }
+                                }
+                            )
                         }
 
                         // Universal Code / Text / Archive Editor Dialog
@@ -659,24 +1041,10 @@ class StagingFilesActivity : ComponentActivity() {
                                 onSaveBytes = { updatedBytes, _ ->
                                     scope.launch {
                                         withContext(Dispatchers.IO) {
-                                            if (!target.localStagingPath.isNullOrBlank()) {
-                                                runCatching { File(target.localStagingPath).writeBytes(updatedBytes) }
-                                            }
+                                            appViewModel.updateStagedFileBytes(target.path, updatedBytes)
                                         }
-                                        val encoded = if (target.localStagingPath.isNullOrBlank()) {
-                                            Base64.encodeToString(updatedBytes, Base64.NO_WRAP)
-                                        } else ""
-                                        appViewModel.updateUploader { cur ->
-                                            cur.copy(
-                                                entries = cur.entries.map {
-                                                    if (it.path == target.path) it.copy(contentBase64 = encoded, size = updatedBytes.size.toLong())
-                                                    else it
-                                                }
-                                            )
-                                        }
-                                        modifiedPaths = modifiedPaths + target.path
                                         editTargetEntry = null
-                                        toastController.showSuccess("Berkas ${target.path} disimpan di staging")
+                                        toastController.showSuccess("Berkas ${target.path} disimpan & disinkronkan ke SQLite")
                                     }
                                 }
                             )
@@ -685,11 +1053,7 @@ class StagingFilesActivity : ComponentActivity() {
                         // File Info & Archive Inspector Dialog
                         if (inspectTargetEntry != null) {
                             val entry = inspectTargetEntry!!
-                            val fileObj = if (!entry.localStagingPath.isNullOrBlank()) File(entry.localStagingPath) else null
-                            val bytes = remember(entry) {
-                                if (fileObj != null && fileObj.exists()) fileObj.readBytes()
-                                else runCatching { Base64.decode(entry.contentBase64, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
-                            }
+                            val bytes = remember(entry) { readEntryBytes(entry) }
                             val isZipArchive = entry.path.endsWith(".zip", true) || entry.path.endsWith(".apk", true) || entry.path.endsWith(".jar", true)
                             val inspectEntries = remember(bytes) {
                                 if (isZipArchive) ZipExtractor.inspectZipBytes(bytes) else emptyList()
@@ -700,15 +1064,15 @@ class StagingFilesActivity : ComponentActivity() {
                                 title = { Text("Info & Inspektur Berkas", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
                                 text = {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
-                                        Text(entry.path, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = BrandDark)
+                                        Text(entry.path, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.dark)
                                         ThinHighlightText("Ukuran: ${ZipExtractor.formatSize(entry.size)} (${entry.size} bytes)")
                                         ThinHighlightText("Status Push: ${if (entry.isSelected) "Akan Di-push" else "Dilewati"}")
-                                        ThinHighlightText("Staging Path: ${entry.localStagingPath ?: "In-Memory"}")
+                                        ThinHighlightText("Sumber Staging: ${entry.localStagingPath ?: "Inline Base64 / SQLite"}")
 
                                         if (isZipArchive) {
-                                            Text("Isi Arsip (${inspectEntries.size} berkas):", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = BrandDark)
+                                            Text("Isi Arsip (${inspectEntries.size} berkas):", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.dark)
                                             Surface(
-                                                color = BrandDark.copy(alpha = 0.05f),
+                                                color = palette.dark.copy(alpha = 0.05f),
                                                 shape = RoundedCornerShape(8.dp),
                                                 modifier = Modifier.fillMaxWidth().height(140.dp)
                                             ) {
@@ -719,12 +1083,12 @@ class StagingFilesActivity : ComponentActivity() {
                                                 }
                                             }
                                         } else {
-                                            Text("Pratinjau Hex / ASCII (1KB pertama):", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = BrandDark)
+                                            Text("Pratinjau Hex / ASCII (1KB pertama):", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.dark)
                                             val asciiPreview = remember(bytes) {
                                                 String(bytes.take(1024).toByteArray(), Charsets.UTF_8).replace(Regex("[\\p{Cntrl}&&[^\r\n\t]]"), ".")
                                             }
                                             Surface(
-                                                color = BrandDark.copy(alpha = 0.05f),
+                                                color = palette.dark.copy(alpha = 0.05f),
                                                 shape = RoundedCornerShape(8.dp),
                                                 modifier = Modifier.fillMaxWidth().height(120.dp)
                                             ) {
@@ -738,10 +1102,10 @@ class StagingFilesActivity : ComponentActivity() {
                                         Button(
                                             onClick = {
                                                 try {
-                                                    val f = if (fileObj != null && fileObj.exists()) fileObj else {
-                                                        val temp = File(context.cacheDir, entry.path.substringAfterLast('/'))
-                                                        temp.writeBytes(bytes)
-                                                        temp
+                                                    val f = if (!entry.localStagingPath.isNullOrBlank() && File(entry.localStagingPath).exists()) {
+                                                        File(entry.localStagingPath)
+                                                    } else {
+                                                        File(context.cacheDir, entry.path.substringAfterLast('/')).apply { writeBytes(bytes) }
                                                     }
                                                     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
                                                     val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -753,7 +1117,7 @@ class StagingFilesActivity : ComponentActivity() {
                                                     toastController.showError("Gagal membuka dengan aplikasi luar: ${e.localizedMessage}")
                                                 }
                                             },
-                                            colors = ButtonDefaults.buttonColors(containerColor = BrandAccent, contentColor = BrandDark)
+                                            colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.dark)
                                         ) {
                                             Icon(Icons.Default.OpenInNew, null, modifier = Modifier.size(14.dp))
                                             Spacer(modifier = Modifier.width(4.dp))
@@ -761,7 +1125,7 @@ class StagingFilesActivity : ComponentActivity() {
                                         }
                                         Button(
                                             onClick = { exportSingleFileLauncher.launch(entry.path.substringAfterLast('/')) },
-                                            colors = ButtonDefaults.buttonColors(containerColor = BrandDark)
+                                            colors = ButtonDefaults.buttonColors(containerColor = palette.dark)
                                         ) {
                                             Icon(Icons.Default.SaveAlt, null, modifier = Modifier.size(14.dp))
                                             Spacer(modifier = Modifier.width(4.dp))
@@ -776,63 +1140,135 @@ class StagingFilesActivity : ComponentActivity() {
                             )
                         }
 
-                        // Image Preview Dialog
+                        // Image Preview Dialog with Pinch-to-Zoom & Pan + Checkerboard Transparency Grid
                         if (imagePreviewEntry != null) {
                             val entry = imagePreviewEntry!!
-                            val bytes = remember(entry) {
-                                if (!entry.localStagingPath.isNullOrBlank() && File(entry.localStagingPath).exists()) {
-                                    File(entry.localStagingPath).readBytes()
-                                } else {
-                                    runCatching { Base64.decode(entry.contentBase64, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
-                                }
-                            }
+                            val bytes = remember(entry) { readEntryBytes(entry) }
                             val bitmap = remember(bytes) {
                                 runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
                             }
+                            var zoomScale by remember(entry) { mutableFloatStateOf(1f) }
+                            var panOffset by remember(entry) { mutableStateOf(Offset.Zero) }
 
                             AlertDialog(
                                 onDismissRequest = { imagePreviewEntry = null },
-                                title = { Text("Pratinjau Gambar", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+                                title = { Text("Pratinjau Gambar (Pinch-to-Zoom)", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
                                 text = {
                                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Text(entry.path, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                                        ThinHighlightText("Resolusi: ${bitmap?.width ?: 0} x ${bitmap?.height ?: 0} px · ${ZipExtractor.formatSize(entry.size)}")
+                                        ThinHighlightText("Resolusi: ${bitmap?.width ?: 0} x ${bitmap?.height ?: 0} px · ${ZipExtractor.formatSize(entry.size)} · Zoom: ${"%.1f".format(zoomScale)}x")
 
                                         Surface(
                                             shape = RoundedCornerShape(12.dp),
-                                            color = BrandDark.copy(alpha = 0.05f),
-                                            modifier = Modifier.fillMaxWidth().height(240.dp)
+                                            color = Color.Transparent,
+                                            border = BorderStroke(1.dp, palette.border),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(260.dp)
+                                                .clip(RoundedCornerShape(12.dp))
                                         ) {
-                                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .background(Color(0xFFE5E7EB))
+                                                    .pointerInput(Unit) {
+                                                        detectTransformGestures { _, pan, zoom, _ ->
+                                                            zoomScale = (zoomScale * zoom).coerceIn(1f, 5f)
+                                                            if (zoomScale > 1f) {
+                                                                panOffset = Offset(
+                                                                    x = (panOffset.x + pan.x).coerceIn(-400f, 400f),
+                                                                    y = (panOffset.y + pan.y).coerceIn(-400f, 400f)
+                                                                )
+                                                            } else {
+                                                                panOffset = Offset.Zero
+                                                            }
+                                                        }
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                // Checkerboard background for alpha channel inspection
+                                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                                    val cell = 16.dp.toPx()
+                                                    val cols = (size.width / cell).toInt() + 1
+                                                    val rows = (size.height / cell).toInt() + 1
+                                                    for (r in 0 until rows) {
+                                                        for (c in 0 until cols) {
+                                                            if ((r + c) % 2 == 0) {
+                                                                drawRect(
+                                                                    color = Color.White,
+                                                                    topLeft = Offset(c * cell, r * cell),
+                                                                    size = androidx.compose.ui.geometry.Size(cell, cell)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 if (bitmap != null) {
                                                     AsyncImage(
-                                                        model = if (!entry.localStagingPath.isNullOrBlank()) File(entry.localStagingPath) else bytes,
-                                                        contentDescription = null,
-                                                        modifier = Modifier.fillMaxSize(),
+                                                        model = bytes,
+                                                        contentDescription = entry.path,
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .graphicsLayer(
+                                                                scaleX = zoomScale,
+                                                                scaleY = zoomScale,
+                                                                translationX = panOffset.x,
+                                                                translationY = panOffset.y
+                                                            ),
                                                         contentScale = ContentScale.Fit
                                                     )
                                                 } else {
-                                                    Icon(Icons.Default.Image, null, tint = BrandRose, modifier = Modifier.size(64.dp))
+                                                    Icon(Icons.Default.Image, null, tint = palette.rose, modifier = Modifier.size(64.dp))
                                                 }
                                             }
                                         }
                                     }
                                 },
                                 confirmButton = {
-                                    Button(onClick = { imagePreviewEntry = null }) { Text("Tutup") }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (zoomScale > 1f) {
+                                            TextButton(onClick = { zoomScale = 1f; panOffset = Offset.Zero }) {
+                                                Text("Reset Zoom")
+                                            }
+                                        }
+                                        Button(onClick = { imagePreviewEntry = null }) { Text("Tutup") }
+                                    }
                                 },
                                 shape = RoundedCornerShape(20.dp)
                             )
                         }
 
-                        // Media Player Dialog
+                        // Media Player Dialog with Seekbar & Temp-File Fallback
                         if (mediaPreviewEntry != null) {
                             val entry = mediaPreviewEntry!!
-                            val fileObj = remember(entry) {
-                                if (!entry.localStagingPath.isNullOrBlank() && File(entry.localStagingPath).exists()) File(entry.localStagingPath) else null
+                            val playableFile = remember(entry) {
+                                val existing = entry.localStagingPath?.let { File(it) }
+                                if (existing != null && existing.exists()) {
+                                    existing
+                                } else {
+                                    val temp = File(context.cacheDir, "media_${System.currentTimeMillis()}_${entry.path.substringAfterLast('/')}")
+                                    runCatching { temp.writeBytes(readEntryBytes(entry)) }
+                                    temp
+                                }
                             }
                             var isPlaying by remember { mutableStateOf(false) }
+                            var durationMs by remember { mutableIntStateOf(0) }
+                            var positionMs by remember { mutableIntStateOf(0) }
                             val mediaPlayer = remember { MediaPlayer() }
+
+                            LaunchedEffect(isPlaying) {
+                                while (isPlaying) {
+                                    runCatching {
+                                        if (mediaPlayer.isPlaying) {
+                                            positionMs = mediaPlayer.currentPosition
+                                            durationMs = mediaPlayer.duration.coerceAtLeast(1)
+                                        } else {
+                                            isPlaying = false
+                                        }
+                                    }
+                                    delay(300)
+                                }
+                            }
 
                             DisposableEffect(entry) {
                                 onDispose {
@@ -850,17 +1286,17 @@ class StagingFilesActivity : ComponentActivity() {
                                 },
                                 title = { Text("Pemutar Media", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
                                 text = {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Text(entry.path, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                                         ThinHighlightText("Ukuran: ${ZipExtractor.formatSize(entry.size)}")
 
                                         Surface(
                                             shape = RoundedCornerShape(16.dp),
-                                            color = BrandDark,
-                                            modifier = Modifier.fillMaxWidth().height(160.dp)
+                                            color = palette.dark,
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                                         ) {
                                             Column(
-                                                modifier = Modifier.fillMaxSize(),
+                                                modifier = Modifier.fillMaxWidth().padding(16.dp),
                                                 verticalArrangement = Arrangement.Center,
                                                 horizontalAlignment = Alignment.CenterHorizontally
                                             ) {
@@ -871,13 +1307,16 @@ class StagingFilesActivity : ComponentActivity() {
                                                             isPlaying = false
                                                         } else {
                                                             runCatching {
-                                                                if (fileObj != null) {
+                                                                if (durationMs == 0) {
                                                                     mediaPlayer.reset()
-                                                                    mediaPlayer.setDataSource(fileObj.absolutePath)
+                                                                    mediaPlayer.setDataSource(playableFile.absolutePath)
                                                                     mediaPlayer.prepare()
-                                                                    mediaPlayer.start()
-                                                                    isPlaying = true
+                                                                    durationMs = mediaPlayer.duration.coerceAtLeast(1)
                                                                 }
+                                                                mediaPlayer.start()
+                                                                isPlaying = true
+                                                            }.onFailure {
+                                                                toastController.showError("Format media tidak didukung pemutar bawaan")
                                                             }
                                                         }
                                                     },
@@ -886,12 +1325,25 @@ class StagingFilesActivity : ComponentActivity() {
                                                     Icon(
                                                         imageVector = if (isPlaying) Icons.Default.PauseCircle else Icons.Default.PlayCircle,
                                                         contentDescription = null,
-                                                        tint = BrandAccent,
+                                                        tint = palette.accent,
                                                         modifier = Modifier.size(56.dp)
                                                     )
                                                 }
-                                                Spacer(modifier = Modifier.height(8.dp))
-                                                Text(if (isPlaying) "Memutar media..." else "Ketuk tombol putar", fontSize = 11.sp, color = BrandCream)
+                                                Slider(
+                                                    value = if (durationMs > 0) positionMs.toFloat() / durationMs.toFloat() else 0f,
+                                                    onValueChange = { ratio ->
+                                                        if (durationMs > 0) {
+                                                            val seekPos = (ratio * durationMs).toInt()
+                                                            positionMs = seekPos
+                                                            runCatching { mediaPlayer.seekTo(seekPos) }
+                                                        }
+                                                    }
+                                                )
+                                                Text(
+                                                    text = "${formatDurationMs(positionMs)} / ${formatDurationMs(durationMs)}",
+                                                    fontSize = 11.sp,
+                                                    color = palette.cream
+                                                )
                                             }
                                         }
                                     }
@@ -908,7 +1360,9 @@ class StagingFilesActivity : ComponentActivity() {
 
                         // New Folder Dialog
                         if (showNewFolderDialog) {
-                            var folderName by remember { mutableStateOf("") }
+                            var folderName by remember(currentPath) {
+                                mutableStateOf(if (currentPath.isNotBlank()) "$currentPath/" else "")
+                            }
                             AlertDialog(
                                 onDismissRequest = { showNewFolderDialog = false },
                                 title = { Text("Buat Folder Baru di Staging") },
@@ -927,13 +1381,18 @@ class StagingFilesActivity : ComponentActivity() {
                                             val clean = folderName.trim().trim('/')
                                             if (clean.isNotBlank()) {
                                                 val dummyPath = "$clean/.gitkeep"
-                                                val entry = FileEntry(path = dummyPath, contentBase64 = Base64.encodeToString(ByteArray(0), Base64.NO_WRAP), size = 0L, isSelected = true)
-                                                appViewModel.applyStagedEntriesMerge(listOf(entry), replaceConflicts = true)
+                                                val entry = FileEntry(
+                                                    path = dummyPath,
+                                                    contentBase64 = Base64.encodeToString(ByteArray(0), Base64.NO_WRAP),
+                                                    size = 0L,
+                                                    isSelected = true
+                                                )
+                                                appViewModel.applyStagedEntriesMerge(listOf(entry), replaceConflicts = true, markAsModified = true)
                                                 showNewFolderDialog = false
                                                 toastController.showSuccess("Folder $clean dibuat!")
                                             }
                                         },
-                                        enabled = folderName.isNotBlank()
+                                        enabled = folderName.trim().trim('/').isNotBlank()
                                     ) {
                                         Text("Buat")
                                     }
@@ -944,9 +1403,11 @@ class StagingFilesActivity : ComponentActivity() {
                             )
                         }
 
-                        // New File Dialog
+                        // New File Dialog (Creates file & optionally opens directly in Universal Editor)
                         if (showNewFileDialog) {
-                            var filePath by remember { mutableStateOf(if (currentPath.isNotBlank()) "$currentPath/new_file.txt" else "new_file.txt") }
+                            var filePath by remember(currentPath) {
+                                mutableStateOf(if (currentPath.isNotBlank()) "$currentPath/new_file.txt" else "new_file.txt")
+                            }
                             var fileContent by remember { mutableStateOf("// KruzenLab Staging File\n") }
                             AlertDialog(
                                 onDismissRequest = { showNewFileDialog = false },
@@ -963,7 +1424,7 @@ class StagingFilesActivity : ComponentActivity() {
                                         OutlinedTextField(
                                             value = fileContent,
                                             onValueChange = { fileContent = it },
-                                            label = { Text("Isi Berkas") },
+                                            label = { Text("Isi Berkas Awal") },
                                             minLines = 3,
                                             maxLines = 6,
                                             modifier = Modifier.fillMaxWidth()
@@ -973,7 +1434,7 @@ class StagingFilesActivity : ComponentActivity() {
                                 confirmButton = {
                                     Button(
                                         onClick = {
-                                            val cleanPath = filePath.trim().removePrefix("/")
+                                            val cleanPath = filePath.trim().trimStart('/')
                                             if (cleanPath.isNotBlank()) {
                                                 val bytes = fileContent.toByteArray(Charsets.UTF_8)
                                                 val entry = FileEntry(
@@ -982,14 +1443,15 @@ class StagingFilesActivity : ComponentActivity() {
                                                     size = bytes.size.toLong(),
                                                     isSelected = true
                                                 )
-                                                appViewModel.applyStagedEntriesMerge(listOf(entry), replaceConflicts = true)
+                                                appViewModel.applyStagedEntriesMerge(listOf(entry), replaceConflicts = true, markAsModified = true)
                                                 showNewFileDialog = false
-                                                toastController.showSuccess("Berkas $cleanPath dibuat!")
+                                                toastController.showSuccess("Berkas $cleanPath dibuat & siap diedit!")
+                                                editTargetEntry = entry to bytes
                                             }
                                         },
-                                        enabled = filePath.isNotBlank()
+                                        enabled = filePath.trim().trimStart('/').isNotBlank()
                                     ) {
-                                        Text("Buat Berkas")
+                                        Text("Buat & Buka Editor")
                                     }
                                 },
                                 dismissButton = {
@@ -1022,13 +1484,7 @@ class StagingFilesActivity : ComponentActivity() {
                                                 val parent = if (target.path.contains('/')) target.path.substringBeforeLast('/') + "/" else ""
                                                 val nextPath = "$parent$trimmed"
                                                 itemToRename = null
-                                                appViewModel.updateUploader { cur ->
-                                                    cur.copy(
-                                                        entries = cur.entries.map {
-                                                            if (it.path == target.path) it.copy(path = nextPath, rawRelativePath = nextPath) else it
-                                                        }
-                                                    )
-                                                }
+                                                appViewModel.renameStagedPath(target.path, nextPath)
                                                 toastController.showSuccess("Berhasil diubah menjadi $nextPath")
                                             }
                                         },
@@ -1047,7 +1503,7 @@ class StagingFilesActivity : ComponentActivity() {
                         if (itemToCopy != null || itemToMove != null) {
                             val target = itemToCopy ?: itemToMove!!
                             val isCopy = itemToCopy != null
-                            var destFolder by remember { mutableStateOf("") }
+                            var destFolder by remember(currentPath) { mutableStateOf(currentPath) }
                             AlertDialog(
                                 onDismissRequest = { itemToCopy = null; itemToMove = null },
                                 title = { Text(if (isCopy) "Salin Berkas ke Folder" else "Pindahkan Berkas ke Folder") },
@@ -1055,7 +1511,7 @@ class StagingFilesActivity : ComponentActivity() {
                                     OutlinedTextField(
                                         value = destFolder,
                                         onValueChange = { destFolder = it },
-                                        label = { Text("Folder Tujuan (e.g. src/utils)") },
+                                        label = { Text("Folder Tujuan (kosong = root, misal: src/utils)") },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
                                     )
@@ -1063,22 +1519,11 @@ class StagingFilesActivity : ComponentActivity() {
                                 confirmButton = {
                                     Button(
                                         onClick = {
-                                            val folder = destFolder.trim().trim('/')
-                                            val fileName = target.path.substringAfterLast('/')
-                                            val nextPath = if (folder.isBlank()) fileName else "$folder/$fileName"
+                                            val nextPath = appViewModel.copyOrMoveStagedPath(target, destFolder, isCopy)
                                             itemToCopy = null
                                             itemToMove = null
-                                            appViewModel.updateUploader { cur ->
-                                                val updated = if (isCopy) {
-                                                    cur.entries + target.copy(path = nextPath, rawRelativePath = nextPath)
-                                                } else {
-                                                    cur.entries.map { if (it.path == target.path) it.copy(path = nextPath, rawRelativePath = nextPath) else it }
-                                                }
-                                                cur.copy(entries = updated)
-                                            }
                                             toastController.showSuccess("Berhasil ${if (isCopy) "disalin" else "dipindahkan"} ke $nextPath")
-                                        },
-                                        enabled = true
+                                        }
                                     ) {
                                         Text("Proses")
                                     }
@@ -1089,6 +1534,288 @@ class StagingFilesActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+
+    private fun readEntryBytes(entry: FileEntry): ByteArray {
+        val local = entry.localStagingPath
+        if (!local.isNullOrBlank()) {
+            val file = File(local)
+            if (file.exists()) {
+                return runCatching { file.readBytes() }.getOrDefault(ByteArray(0))
+            }
+        }
+        if (entry.contentBase64.isEmpty()) return ByteArray(0)
+        return runCatching { Base64.decode(entry.contentBase64, Base64.DEFAULT) }
+            .getOrDefault(entry.contentBase64.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun buildDirectoryTreeNodes(
+        entries: List<FileEntry>,
+        expandedFolders: Set<String>
+    ): List<StagingTreeNode> {
+        val foldersMap = sortedMapOf<String, MutableList<FileEntry>>()
+        val filesByFolder = mutableMapOf<String, MutableList<FileEntry>>()
+
+        entries.forEach { entry ->
+            val clean = entry.path.replace("\\", "/").trimStart('/')
+            val parent = if (clean.contains('/')) clean.substringBeforeLast('/') else ""
+            filesByFolder.getOrPut(parent) { mutableListOf() }.add(entry)
+            val segments = clean.split('/')
+            var acc = ""
+            for (i in 0 until segments.size - 1) {
+                acc = if (acc.isEmpty()) segments[i] else "$acc/${segments[i]}"
+                foldersMap.getOrPut(acc) { mutableListOf() }.add(entry)
+            }
+        }
+
+        val childrenFolders = mutableMapOf<String, MutableList<String>>()
+        foldersMap.keys.forEach { full ->
+            val parent = if (full.contains('/')) full.substringBeforeLast('/') else ""
+            childrenFolders.getOrPut(parent) { mutableListOf() }.add(full)
+        }
+
+        val result = mutableListOf<StagingTreeNode>()
+        fun appendChildren(parentPath: String, depth: Int) {
+            childrenFolders[parentPath]?.sortedBy { it.lowercase() }?.forEach { folderFull ->
+                val list = foldersMap[folderFull] ?: emptyList()
+                val sel = list.count { it.isSelected }
+                val expanded = folderFull in expandedFolders
+                result.add(
+                    StagingTreeNode.FolderNode(
+                        key = "tree_dir_$folderFull",
+                        fullPath = folderFull,
+                        name = folderFull.substringAfterLast('/'),
+                        depth = depth,
+                        fileCount = list.size,
+                        selectedCount = sel,
+                        totalBytes = list.sumOf { it.size },
+                        allSelected = list.isNotEmpty() && sel == list.size,
+                        isExpanded = expanded
+                    )
+                )
+                if (expanded) {
+                    appendChildren(folderFull, depth + 1)
+                }
+            }
+            filesByFolder[parentPath]?.sortedBy { it.path.substringAfterLast('/').lowercase() }?.forEach { entry ->
+                result.add(
+                    StagingTreeNode.FileNode(
+                        key = "tree_file_${entry.path}",
+                        entry = entry,
+                        displayName = entry.path.substringAfterLast('/'),
+                        depth = depth
+                    )
+                )
+            }
+        }
+        appendChildren("", 0)
+        return result
+    }
+
+    private fun formatDurationMs(ms: Int): String {
+        val totalSec = (ms / 1000).coerceAtLeast(0)
+        val min = totalSec / 60
+        val sec = totalSec % 60
+        return "%02d:%02d".format(min, sec)
+    }
+}
+
+@Composable
+private fun StagingFileItemCard(
+    entry: FileEntry,
+    titleOverride: String,
+    indentDp: Int,
+    isModified: Boolean,
+    palette: KruzenPalette,
+    onToggleSelect: (Boolean) -> Unit,
+    onOpenDefault: () -> Unit,
+    onOpenCodeEditor: () -> Unit,
+    onOpenImagePreview: () -> Unit,
+    onOpenMediaPreview: () -> Unit,
+    onInspect: () -> Unit,
+    onExport: () -> Unit,
+    onRename: () -> Unit,
+    onCopyTo: () -> Unit,
+    onMoveTo: () -> Unit,
+    onDuplicate: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val ext = entry.path.substringAfterLast('.', "").lowercase()
+    val isImage = ext in setOf("png", "jpg", "jpeg", "webp", "gif", "svg", "bmp")
+    val isMedia = ext in setOf("mp4", "mkv", "webm", "mp3", "wav", "ogg", "m4a", "aac")
+    val isArchive = ext in setOf("zip", "apk", "jar", "aab", "dex", "so", "bin")
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = palette.cardBg,
+        border = BorderStroke(0.75.dp, palette.border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = indentDp.dp)
+            .clickable { onOpenDefault() }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(
+                checked = entry.isSelected,
+                onCheckedChange = onToggleSelect,
+                modifier = Modifier.size(24.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+
+            Icon(
+                imageVector = when {
+                    isImage -> Icons.Default.Image
+                    isMedia -> Icons.Default.PlayCircle
+                    isArchive -> Icons.Default.Archive
+                    else -> Icons.Default.Code
+                },
+                contentDescription = null,
+                tint = palette.rose,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = titleOverride,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.dark,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (isModified) {
+                        Surface(
+                            color = palette.accent.copy(alpha = 0.25f),
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Text(
+                                text = "Modified",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.dark,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                ThinHighlightText(
+                    text = "${entry.path} · ${ZipExtractor.formatSize(entry.size)}",
+                    color = palette.textMuted
+                )
+            }
+
+            var menuExpanded by remember { mutableStateOf(false) }
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "Menu", tint = palette.dark, modifier = Modifier.size(18.dp))
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Buka di Universal Editor/Viewer") },
+                        leadingIcon = { Icon(Icons.Default.Edit, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenCodeEditor()
+                        }
+                    )
+                    if (isImage) {
+                        DropdownMenuItem(
+                            text = { Text("Pratinjau Gambar (Zoom)") },
+                            leadingIcon = { Icon(Icons.Default.Image, null) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenImagePreview()
+                            }
+                        )
+                    }
+                    if (isMedia) {
+                        DropdownMenuItem(
+                            text = { Text("Putar Media Audio/Video") },
+                            leadingIcon = { Icon(Icons.Default.PlayArrow, null) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenMediaPreview()
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("Info & Inspektur Arsip/Biner") },
+                        leadingIcon = { Icon(Icons.Default.Info, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onInspect()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Export ke Perangkat") },
+                        leadingIcon = { Icon(Icons.Default.SaveAlt, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onExport()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Ubah Nama (Rename)") },
+                        leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onRename()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Salin ke Folder") },
+                        leadingIcon = { Icon(Icons.Default.FileCopy, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onCopyTo()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Pindahkan ke Folder") },
+                        leadingIcon = { Icon(Icons.Default.DriveFileMove, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onMoveTo()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Duplikat") },
+                        leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onDuplicate()
+                        }
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("Hapus Berkas", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                        onClick = {
+                            menuExpanded = false
+                            onDelete()
+                        }
+                    )
                 }
             }
         }

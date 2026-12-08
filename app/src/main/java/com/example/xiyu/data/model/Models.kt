@@ -85,6 +85,13 @@ data class ContentDeleteRequest(
     val branch: String? = null
 )
 
+data class GitHubReleaseAsset(
+    val id: Long,
+    val name: String,
+    val size: Long = 0L,
+    @SerializedName("browser_download_url") val browserDownloadUrl: String = ""
+)
+
 data class GitHubRelease(
     val id: Long,
     @SerializedName("tag_name") val tagName: String,
@@ -93,7 +100,8 @@ data class GitHubRelease(
     val prerelease: Boolean,
     @SerializedName("created_at") val createdAt: String?,
     @SerializedName("html_url") val htmlUrl: String?,
-    @SerializedName("upload_url") val uploadUrl: String? = null
+    @SerializedName("upload_url") val uploadUrl: String? = null,
+    val assets: List<GitHubReleaseAsset>? = null
 )
 
 data class CreateReleaseRequest(

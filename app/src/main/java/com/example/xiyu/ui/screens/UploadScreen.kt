@@ -37,6 +37,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.xiyu.StagingFilesActivity
 import com.example.xiyu.data.model.FileEntry
 import com.example.xiyu.data.model.SplitBatchPart
@@ -106,7 +109,19 @@ fun UploadScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { /* Worker starts regardless; notification shows if granted */ }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                appViewModel.reloadStagedFilesFromDb()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(Unit) {
+        appViewModel.reloadStagedFilesFromDb()
         if (state.existingRepos.isEmpty()) {
             appViewModel.refreshUploaderRepos()
         }
@@ -928,7 +943,11 @@ fun UploadScreen(
                         // Primary Button to Open StagingFilesActivity
                         Button(
                             onClick = {
-                                context.startActivity(Intent(context, StagingFilesActivity::class.java))
+                                val intent = Intent(context, StagingFilesActivity::class.java).apply {
+                                    putExtra(StagingFilesActivity.EXTRA_INITIAL_PATH, "")
+                                    putExtra(StagingFilesActivity.EXTRA_INITIAL_VIEW_MODE, StagingFilesActivity.VIEW_MODE_DIR)
+                                }
+                                context.startActivity(intent)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
                             shape = RoundedCornerShape(16.dp),
@@ -940,6 +959,51 @@ fun UploadScreen(
                             Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Buka File Manager & Staging Lengkap ⚡", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Quick Mode Shortcuts: Kerangka Direktori & Semua Berkas
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val intent = Intent(context, StagingFilesActivity::class.java).apply {
+                                        putExtra(StagingFilesActivity.EXTRA_INITIAL_PATH, "")
+                                        putExtra(StagingFilesActivity.EXTRA_INITIAL_VIEW_MODE, StagingFilesActivity.VIEW_MODE_TREE)
+                                    }
+                                    context.startActivity(intent)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("open_staging_tree_btn")
+                            ) {
+                                Icon(Icons.Default.AccountTree, contentDescription = null, tint = palette.rose, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Kerangka Direktori", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark, maxLines = 1, softWrap = false)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val intent = Intent(context, StagingFilesActivity::class.java).apply {
+                                        putExtra(StagingFilesActivity.EXTRA_INITIAL_PATH, "")
+                                        putExtra(StagingFilesActivity.EXTRA_INITIAL_VIEW_MODE, StagingFilesActivity.VIEW_MODE_ALL)
+                                    }
+                                    context.startActivity(intent)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("open_staging_all_btn")
+                            ) {
+                                Icon(Icons.Default.ViewList, contentDescription = null, tint = palette.rose, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Semua Folder & Berkas", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark, maxLines = 1, softWrap = false)
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(12.dp))
@@ -957,7 +1021,11 @@ fun UploadScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            context.startActivity(Intent(context, StagingFilesActivity::class.java))
+                                            val intent = Intent(context, StagingFilesActivity::class.java).apply {
+                                                putExtra(StagingFilesActivity.EXTRA_INITIAL_PATH, summary.folderKey)
+                                                putExtra(StagingFilesActivity.EXTRA_INITIAL_VIEW_MODE, StagingFilesActivity.VIEW_MODE_DIR)
+                                            }
+                                            context.startActivity(intent)
                                         }
                                 ) {
                                     Row(
@@ -1195,6 +1263,17 @@ fun UploadScreen(
                                         isRefreshingRepos = false
                                         toastController.showSuccess("Daftar repositori diperbarui")
                                     }
+                                )
+                            }
+                            state.selectedExistingRepo?.let { targetRepo ->
+                                Spacer(modifier = Modifier.height(6.dp))
+                                CopyAndOpenUrlButtons(
+                                    url = GitHubLinkBuilder.repoUrl(targetRepo.fullName, targetRepo.htmlUrl),
+                                    label = "URL Repo ${targetRepo.name}",
+                                    copyText = "Salin Link Repo",
+                                    openText = "Buka di Browser",
+                                    copyTestTag = "uploader_copy_repo_url_btn",
+                                    openTestTag = "uploader_open_repo_url_btn"
                                 )
                             }
                         }
@@ -1459,12 +1538,35 @@ fun UploadScreen(
                 )
             },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Berhasil mengirim ${res.fileCount} file ke ${res.fullName}.", fontSize = 13.sp, color = palette.dark)
-                    Spacer(modifier = Modifier.height(6.dp))
                     ThinHighlightText("Commit SHA: ${res.commitSha?.take(8) ?: "unknown"}")
-                    Spacer(modifier = Modifier.height(6.dp))
                     ThinHighlightText("Transaksi background atomic tree selesai & dicatat ke SQLite.")
+
+                    val fullRepo = res.fullName ?: ""
+                    val resolvedCommitUrl = GitHubLinkBuilder.commitUrl(fullRepo, res.commitSha, res.htmlUrl)
+                    val resolvedRepoUrl = GitHubLinkBuilder.repoUrl(fullRepo, res.repoUrl)
+                    if (fullRepo.isNotBlank()) {
+                        HorizontalDivider(color = palette.border)
+                        Text("Tautan Commit:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.dark)
+                        CopyAndOpenUrlButtons(
+                            url = resolvedCommitUrl,
+                            label = "URL Commit",
+                            copyText = "Salin URL Commit",
+                            openText = "Buka Commit",
+                            copyTestTag = "commit_success_copy_url_btn",
+                            openTestTag = "commit_success_open_url_btn"
+                        )
+                        Text("Tautan Repositori:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.dark)
+                        CopyAndOpenUrlButtons(
+                            url = resolvedRepoUrl,
+                            label = "URL Repo",
+                            copyText = "Salin URL Repo",
+                            openText = "Buka Repo",
+                            copyTestTag = "commit_success_copy_repo_btn",
+                            openTestTag = "commit_success_open_repo_btn"
+                        )
+                    }
                 }
             },
             confirmButton = {

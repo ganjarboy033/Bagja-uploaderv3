@@ -281,6 +281,33 @@ fun CiCdMonitorScreen(
                         Text("Secrets", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark, maxLines = 1, softWrap = false)
                     }
                 }
+
+                if (selectedRepo != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CopyAndOpenUrlButtons(
+                            url = GitHubLinkBuilder.actionsHubUrl(selectedRepo.fullName),
+                            label = "URL GitHub Actions",
+                            copyText = "Salin Link Actions",
+                            openText = "Buka Actions",
+                            copyTestTag = "cicd_copy_actions_url_btn",
+                            openTestTag = "cicd_open_actions_url_btn"
+                        )
+                        CopyAndOpenUrlButtons(
+                            url = GitHubLinkBuilder.repoUrl(selectedRepo.fullName, selectedRepo.htmlUrl),
+                            label = "URL Repo",
+                            copyText = "Salin Link Repo",
+                            openText = "Buka Repo",
+                            copyTestTag = "cicd_copy_repo_url_btn",
+                            openTestTag = "cicd_open_repo_url_btn"
+                        )
+                    }
+                }
             }
         }
 
@@ -348,6 +375,7 @@ fun CiCdMonitorScreen(
                 val isActiveRun = run.status == "queued" || run.status == "in_progress" || run.status == "waiting" || run.status == "pending"
                 CiCdRunCard(
                     run = run,
+                    repoFullName = selectedRepo?.fullName ?: "",
                     isCancelling = state.cancellingRunId == run.id,
                     isRerunning = state.rerunningRunId == run.id,
                     onClick = { appViewModel.openCiCdRunDetail(run) },
@@ -1378,6 +1406,7 @@ private fun WorkflowQuickChip(
 @Composable
 private fun CiCdRunCard(
     run: WorkflowRun,
+    repoFullName: String = "",
     isCancelling: Boolean = false,
     isRerunning: Boolean = false,
     onClick: () -> Unit,
@@ -1525,6 +1554,19 @@ private fun CiCdRunCard(
                         }
                     }
                 }
+            }
+
+            val runWebUrl = GitHubLinkBuilder.workflowRunUrl(repoFullName, run.id, run.htmlUrl)
+            if (runWebUrl.startsWith("http")) {
+                Spacer(modifier = Modifier.height(8.dp))
+                CopyAndOpenUrlButtons(
+                    url = runWebUrl,
+                    label = "URL Build #${run.id}",
+                    copyText = "Salin Link Run",
+                    openText = "Buka Browser",
+                    copyTestTag = "cicd_copy_run_url_${run.id}",
+                    openTestTag = "cicd_open_run_url_${run.id}"
+                )
             }
         }
     }
@@ -1840,6 +1882,15 @@ private fun CiCdRunDetailDialog(
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Run Commit Terbaru", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
+
+                    CopyAndOpenUrlButtons(
+                        url = GitHubLinkBuilder.workflowRunUrl("$owner/$repoName", run.id, run.htmlUrl),
+                        label = "URL Workflow Run #${run.id}",
+                        copyText = "Salin Link Run",
+                        openText = "Buka Browser",
+                        copyTestTag = "detail_copy_run_url_btn",
+                        openTestTag = "detail_open_run_url_btn"
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -2170,6 +2221,17 @@ private fun CiCdRunDetailDialog(
                                                     }
                                                 }
                                             }
+
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            val artBrowserUrl = GitHubLinkBuilder.artifactBrowserUrl("$owner/$repoName", run.id, art.id)
+                                            CopyAndOpenUrlButtons(
+                                                url = artBrowserUrl,
+                                                label = "URL Unduh Artifact ${art.name}",
+                                                copyText = "Salin Link Artifact",
+                                                openText = "Unduh di Browser",
+                                                copyTestTag = "artifact_copy_url_btn_${art.id}",
+                                                openTestTag = "artifact_open_url_btn_${art.id}"
+                                            )
                                         }
                                     }
                                 }

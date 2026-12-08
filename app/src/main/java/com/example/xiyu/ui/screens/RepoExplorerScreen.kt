@@ -445,6 +445,16 @@ fun RepoExplorerScreen(
                                     Text("Vercel", fontSize = 11.sp, maxLines = 1, softWrap = false)
                                 }
                             }
+
+                            val activeDirUrl = GitHubLinkBuilder.treeUrl(selectedRepo.fullName, selectedBranch, currentPath)
+                            CopyAndOpenUrlButtons(
+                                url = activeDirUrl,
+                                label = if (currentPath.isBlank()) "URL Repo/Branch" else "URL Folder $currentPath",
+                                copyText = if (currentPath.isBlank()) "Salin URL Repo" else "Salin URL Folder",
+                                openText = "Buka Browser",
+                                copyTestTag = "explorer_copy_dir_url_btn",
+                                openTestTag = "explorer_open_dir_url_btn"
+                            )
                         }
                     }
                 }
@@ -796,32 +806,74 @@ fun RepoExplorerScreen(
                                         }
 
                                         DropdownMenuItem(
-                                            text = { Text("Salin Raw URL") },
-                                            leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
+                                            text = { Text(if (isDir) "Salin Link Folder (GitHub)" else "Salin Link File (GitHub)") },
+                                            leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
                                             onClick = {
                                                 itemMenuExpanded = false
                                                 selectedRepo?.let { r ->
-                                                    val rawUrl = "https://raw.githubusercontent.com/${r.fullName}/$selectedBranch/${item.path}"
-                                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                                    clipboard.setPrimaryClip(ClipData.newPlainText("Raw URL", rawUrl))
-                                                    toastController.showSuccess("Raw URL disalin!")
+                                                    val webUrl = if (isDir) {
+                                                        GitHubLinkBuilder.treeUrl(r.fullName, selectedBranch, item.path)
+                                                    } else {
+                                                        GitHubLinkBuilder.blobUrl(r.fullName, selectedBranch, item.path, item.htmlUrl)
+                                                    }
+                                                    copyUrlToClipboard(context, if (isDir) "URL Folder" else "URL File", webUrl, toastController)
                                                 }
                                             }
                                         )
 
                                         DropdownMenuItem(
-                                            text = { Text("Salin jsDelivr CDN") },
-                                            leadingIcon = { Icon(Icons.Default.Bolt, contentDescription = null) },
+                                            text = { Text("Buka di Browser") },
+                                            leadingIcon = { Icon(Icons.Default.OpenInNew, contentDescription = null) },
                                             onClick = {
                                                 itemMenuExpanded = false
                                                 selectedRepo?.let { r ->
-                                                    val cdnUrl = "https://cdn.jsdelivr.net/gh/${r.fullName}@$selectedBranch/${item.path}"
-                                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                                    clipboard.setPrimaryClip(ClipData.newPlainText("jsDelivr CDN", cdnUrl))
-                                                    toastController.showSuccess("jsDelivr CDN URL disalin!")
+                                                    val webUrl = if (isDir) {
+                                                        GitHubLinkBuilder.treeUrl(r.fullName, selectedBranch, item.path)
+                                                    } else {
+                                                        GitHubLinkBuilder.blobUrl(r.fullName, selectedBranch, item.path, item.htmlUrl)
+                                                    }
+                                                    openUrlInBrowser(context, webUrl, toastController)
                                                 }
                                             }
                                         )
+
+                                        if (!isDir) {
+                                            DropdownMenuItem(
+                                                text = { Text("Salin Raw URL") },
+                                                leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
+                                                onClick = {
+                                                    itemMenuExpanded = false
+                                                    selectedRepo?.let { r ->
+                                                        val rawUrl = GitHubLinkBuilder.rawUrl(r.fullName, selectedBranch, item.path, item.downloadUrl)
+                                                        copyUrlToClipboard(context, "Raw URL", rawUrl, toastController)
+                                                    }
+                                                }
+                                            )
+
+                                            DropdownMenuItem(
+                                                text = { Text("Buka Raw / Unduh di Browser") },
+                                                leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                                onClick = {
+                                                    itemMenuExpanded = false
+                                                    selectedRepo?.let { r ->
+                                                        val rawUrl = GitHubLinkBuilder.rawUrl(r.fullName, selectedBranch, item.path, item.downloadUrl)
+                                                        openUrlInBrowser(context, rawUrl, toastController)
+                                                    }
+                                                }
+                                            )
+
+                                            DropdownMenuItem(
+                                                text = { Text("Salin jsDelivr CDN") },
+                                                leadingIcon = { Icon(Icons.Default.Bolt, contentDescription = null) },
+                                                onClick = {
+                                                    itemMenuExpanded = false
+                                                    selectedRepo?.let { r ->
+                                                        val cdnUrl = GitHubLinkBuilder.cdnUrl(r.fullName, selectedBranch, item.path)
+                                                        copyUrlToClipboard(context, "jsDelivr CDN URL", cdnUrl, toastController)
+                                                    }
+                                                }
+                                            )
+                                        }
 
                                         HorizontalDivider()
 
@@ -1329,6 +1381,12 @@ fun RepoExplorerScreen(
             initialBytes = rawBytes,
             allowRemoteCommit = true,
             isSaving = isSavingEditor,
+            remoteHtmlUrl = selectedRepo?.let { r ->
+                GitHubLinkBuilder.blobUrl(r.fullName, selectedBranch, targetItem.path, targetItem.htmlUrl)
+            },
+            remoteRawUrl = selectedRepo?.let { r ->
+                GitHubLinkBuilder.rawUrl(r.fullName, selectedBranch, targetItem.path, targetItem.downloadUrl)
+            },
             onRunWorkflow = if (isEditorWorkflow && selectedRepo != null) {
                 {
                     editingTarget = null
