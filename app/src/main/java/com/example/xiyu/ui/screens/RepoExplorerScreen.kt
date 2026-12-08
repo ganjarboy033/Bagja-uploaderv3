@@ -88,6 +88,8 @@ fun RepoExplorerScreen(
     var showBranchCompareDialog by remember { mutableStateOf(false) }
     var showGlobalSearchDialog by remember { mutableStateOf(false) }
     var showVercelDeployDialog by remember { mutableStateOf(false) }
+    var showRunWorkflowDialog by remember { mutableStateOf(false) }
+    var runWorkflowTargetPath by remember { mutableStateOf<String?>(null) }
 
     // Multi-select for batch delete
     var isMultiSelectMode by remember { mutableStateOf(false) }
@@ -351,17 +353,13 @@ fun RepoExplorerScreen(
                 }
             }
 
-            // Branch Switcher + Compare Branch + Vercel Deploy Row
+            // Branch Switcher + Quick Workflow / Compare / Vercel Row
             if (selectedRepo != null) {
                 item(key = "explorer_branch_row") {
                     val branchNames = remember(branches, selectedBranch) {
                         if (branches.isNotEmpty()) branches.map { it.name } else listOf(selectedBranch)
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         SearchableDropdownField(
                             title = "Pilih Branch (${selectedRepo.name})",
                             items = branchNames,
@@ -378,49 +376,74 @@ fun RepoExplorerScreen(
                                     else toastController.showSuccess("Beralih ke branch $bName")
                                 }
                             },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.fillMaxWidth(),
                             testTagName = "explorer_branch_switcher"
                         )
 
-                        if (configState.enableBranchCompare) {
-                            OutlinedButton(
-                                onClick = { showBranchCompareDialog = true },
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = {
+                                    runWorkflowTargetPath = null
+                                    showRunWorkflowDialog = true
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
                                 shape = RoundedCornerShape(10.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 modifier = Modifier
                                     .height(34.dp)
-                                    .testTag("branch_compare_btn")
+                                    .testTag("explorer_run_workflow_btn")
                             ) {
-                                Icon(Icons.Default.CompareArrows, contentDescription = null, tint = palette.rose, modifier = Modifier.size(15.dp))
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Compare", fontSize = 11.sp, color = palette.dark, maxLines = 1, softWrap = false)
+                                Text("Run Workflow", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             }
-                        }
 
-                        if (configState.enableVercelWebhook) {
-                            val hasHook = repoWebhooks.any { it.repoFullName == selectedRepo.fullName }
-                            OutlinedButton(
-                                onClick = { showVercelDeployDialog = true },
-                                shape = RoundedCornerShape(10.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, if (hasHook) palette.accent else palette.border),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (hasHook) palette.dark else palette.cardBg,
-                                    contentColor = if (hasHook) palette.cream else palette.dark
-                                ),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                modifier = Modifier
-                                    .height(34.dp)
-                                    .testTag("vercel_deploy_explorer_btn")
-                            ) {
-                                Icon(
-                                    Icons.Default.RocketLaunch,
-                                    contentDescription = null,
-                                    tint = if (hasHook) palette.accent else palette.rose,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Vercel", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                            if (configState.enableBranchCompare) {
+                                OutlinedButton(
+                                    onClick = { showBranchCompareDialog = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .testTag("branch_compare_btn")
+                                ) {
+                                    Icon(Icons.Default.CompareArrows, contentDescription = null, tint = palette.rose, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Compare", fontSize = 11.sp, color = palette.dark, maxLines = 1, softWrap = false)
+                                }
+                            }
+
+                            if (configState.enableVercelWebhook) {
+                                val hasHook = repoWebhooks.any { it.repoFullName == selectedRepo.fullName }
+                                OutlinedButton(
+                                    onClick = { showVercelDeployDialog = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, if (hasHook) palette.accent else palette.border),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (hasHook) palette.dark else palette.cardBg,
+                                        contentColor = if (hasHook) palette.cream else palette.dark
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .testTag("vercel_deploy_explorer_btn")
+                                ) {
+                                    Icon(
+                                        Icons.Default.RocketLaunch,
+                                        contentDescription = null,
+                                        tint = if (hasHook) palette.accent else palette.rose,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Vercel", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                }
                             }
                         }
                     }
@@ -664,6 +687,30 @@ fun RepoExplorerScreen(
                                     )
                                 }
 
+                                val isWorkflowYaml = !isDir &&
+                                    (item.name.endsWith(".yml", ignoreCase = true) || item.name.endsWith(".yaml", ignoreCase = true)) &&
+                                    (currentPath.equals(".github/workflows", ignoreCase = true) || item.path.startsWith(".github/workflows/", ignoreCase = true))
+
+                                if (isWorkflowYaml && !isMultiSelectMode) {
+                                    Button(
+                                        onClick = {
+                                            runWorkflowTargetPath = item.path
+                                            showRunWorkflowDialog = true
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier
+                                            .height(28.dp)
+                                            .padding(end = 4.dp)
+                                            .testTag("explorer_inline_run_wf_${item.name}")
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.accent, modifier = Modifier.size(13.dp))
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text("Run", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+
                                 // Quick actions menu
                                 var itemMenuExpanded by remember { mutableStateOf(false) }
                                 Box {
@@ -678,6 +725,17 @@ fun RepoExplorerScreen(
                                         expanded = itemMenuExpanded,
                                         onDismissRequest = { itemMenuExpanded = false }
                                     ) {
+                                        if (isWorkflowYaml) {
+                                            DropdownMenuItem(
+                                                text = { Text("Run Workflow Ini", fontWeight = FontWeight.Bold) },
+                                                leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.rose) },
+                                                onClick = {
+                                                    itemMenuExpanded = false
+                                                    runWorkflowTargetPath = item.path
+                                                    showRunWorkflowDialog = true
+                                                }
+                                            )
+                                        }
                                         if (!isDir) {
                                             DropdownMenuItem(
                                                 text = { Text("Buka di Editor Universal") },
@@ -1263,12 +1321,21 @@ fun RepoExplorerScreen(
     // Universal Multi-Mode File Editor & Inspector
     if (editingTarget != null) {
         val (targetItem, rawBytes) = editingTarget!!
+        val isEditorWorkflow = targetItem.path.startsWith(".github/workflows/", ignoreCase = true) &&
+            (targetItem.name.endsWith(".yml", ignoreCase = true) || targetItem.name.endsWith(".yaml", ignoreCase = true))
         UniversalFileEditorDialog(
             fileName = targetItem.name,
             filePath = targetItem.path,
             initialBytes = rawBytes,
             allowRemoteCommit = true,
             isSaving = isSavingEditor,
+            onRunWorkflow = if (isEditorWorkflow && selectedRepo != null) {
+                {
+                    editingTarget = null
+                    runWorkflowTargetPath = targetItem.path
+                    showRunWorkflowDialog = true
+                }
+            } else null,
             onDismiss = { if (!isSavingEditor) editingTarget = null },
             onSaveBytes = { updatedBytes, msg ->
                 isSavingEditor = true
@@ -1482,6 +1549,20 @@ fun RepoExplorerScreen(
                 }
             },
             onDismiss = { showBatchDeleteConfirm = false }
+        )
+    }
+
+    // Dialog: Run Workflow (from Files tab shortcut, inline workflow row, or universal editor)
+    if (showRunWorkflowDialog && selectedRepo != null) {
+        RunWorkflowDialog(
+            appViewModel = appViewModel,
+            repo = selectedRepo,
+            initialBranch = selectedBranch,
+            preselectedWorkflowPath = runWorkflowTargetPath,
+            onDismiss = {
+                showRunWorkflowDialog = false
+                runWorkflowTargetPath = null
+            }
         )
     }
 }

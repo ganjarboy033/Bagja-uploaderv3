@@ -1,6 +1,7 @@
 package com.example.xiyu.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -36,6 +37,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.example.xiyu.StagingFilesActivity
 import com.example.xiyu.data.model.FileEntry
 import com.example.xiyu.data.model.SplitBatchPart
 import com.example.xiyu.data.model.UploadArchiveMode
@@ -46,7 +48,6 @@ import com.example.xiyu.ui.theme.*
 import com.example.xiyu.util.FolderImporter
 import com.example.xiyu.util.WorkflowTemplateGenerator
 import com.example.xiyu.util.ZipExtractor
-import com.example.xiyu.util.ZipInspectEntry
 import com.example.xiyu.viewmodel.AppStateViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -66,23 +67,6 @@ private data class PendingImportBatch(
     val sourceModeName: String?,
     val conflictingPaths: List<String>
 )
-
-private sealed interface StagingRowItem {
-    val key: String
-
-    data class FolderHeader(
-        val folderKey: String,
-        val entries: List<FileEntry>
-    ) : StagingRowItem {
-        override val key: String = "fld_$folderKey"
-    }
-
-    data class FileRow(
-        val entry: FileEntry
-    ) : StagingRowItem {
-        override val key: String = "fil_${entry.path}"
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -104,7 +88,6 @@ fun UploadScreen(
         runCatching { SourceMode.valueOf(state.sourceModeName) }.getOrDefault(SourceMode.ARCHIVE)
     }
 
-    var stagingSelectionFilter by remember { mutableStateOf("ALL") }
     var isRefreshingRepos by remember { mutableStateOf(false) }
     var isScanningRepos by remember { mutableStateOf(false) }
     var isExtracting by remember { mutableStateOf(false) }
@@ -115,11 +98,7 @@ fun UploadScreen(
     var pastePath by remember { mutableStateOf("README.md") }
     var pasteContent by remember { mutableStateOf("# kruzenlab-uploader Project\n\nUploaded via kruzenlab-uploader by DEV BAGJA / KruzenLab ⚡\n") }
 
-    // Staged file inspection / editing (bytes loaded asynchronously on Dispatchers.IO)
-    var stagedEditorPayload by remember { mutableStateOf<Pair<FileEntry, ByteArray>?>(null) }
-    var largeBinaryEntryToInspect by remember { mutableStateOf<FileEntry?>(null) }
     var pendingConflictBatch by remember { mutableStateOf<PendingImportBatch?>(null) }
-    var entryPendingReplacePath by remember { mutableStateOf<String?>(null) }
     var showCommitConfirmDialog by remember { mutableStateOf(false) }
     var showSplitCommitConfirmDialog by remember { mutableStateOf(false) }
 
@@ -157,70 +136,18 @@ fun UploadScreen(
         state.entries.count { it.isSelected && it.path in garbageScan.garbagePaths }
     }
 
-    val visibleEntries = remember(state.entries, state.searchFilter, stagingSelectionFilter, isSplitMode, state.assignedPartByPath) {
-        val q = state.searchFilter.trim()
-        state.entries.filter { entry ->
-            val selectedFlag = if (isSplitMode) state.assignedPartByPath.containsKey(entry.path) else entry.isSelected
-            val matchesFilter = when (stagingSelectionFilter) {
-                "SELECTED" -> selectedFlag
-                "UNSELECTED" -> !selectedFlag
-                else -> true
-            }
-            val matchesQuery = q.isEmpty() || entry.path.contains(q, ignoreCase = true)
-            matchesFilter && matchesQuery
-        }
-    }
-
-    val stagingRows = remember(visibleEntries, state.isFilesExpanded) {
-        if (!state.isFilesExpanded || visibleEntries.isEmpty()) {
-            emptyList()
-        } else {
-            val grouped = visibleEntries.groupBy { it.path.substringBeforeLast('/', "") }
-            buildList {
-                grouped.forEach { (folderKey, entriesInFolder) ->
-                    add(StagingRowItem.FolderHeader(folderKey, entriesInFolder))
-                    entriesInFolder.forEach { entry ->
-                        add(StagingRowItem.FileRow(entry))
-                    }
-                }
-            }
-        }
-    }
-
-    val partStatsByIndex = remember(state.entries, state.assignedPartByPath, state.splitParts) {
-        val entryByPath = state.entries.associateBy { it.path }
-        state.splitParts.associate { part ->
-            val files = state.assignedPartByPath.entries
-                .filter { it.value == part.partIndex }
-                .mapNotNull { entryByPath[it.key] }
-            part.partIndex to (files.size to files.sumOf { it.size })
-        }
-    }
-
-    fun openStagedEntryAsync(entry: FileEntry) {
-        if (entry.size > 6L * 1024L * 1024L) {
-            largeBinaryEntryToInspect = entry
-            return
-        }
-        scope.launch {
-            val loadedBytes = withContext(Dispatchers.IO) {
-                val stagingPath = entry.localStagingPath
-                if (!stagingPath.isNullOrBlank() && File(stagingPath).exists()) {
-                    try {
-                        File(stagingPath).readBytes()
-                    } catch (_: Exception) {
-                        ByteArray(0)
-                    }
-                } else {
-                    try {
-                        Base64.decode(entry.contentBase64, Base64.DEFAULT)
-                    } catch (_: Exception) {
-                        entry.contentBase64.toByteArray(Charsets.UTF_8)
-                    }
-                }
-            }
-            stagedEditorPayload = entry to loadedBytes
-        }
+    // Folder Summaries for Uploader Tab main card
+    val folderSummaries = remember(state.entries) {
+        state.entries.groupBy { if (it.path.contains('/')) it.path.substringBeforeLast('/') else "" }
+            .entries.map { (folderKey, entries) ->
+                FolderSummaryItem(
+                    folderKey = folderKey,
+                    entries = entries,
+                    fileCount = entries.size,
+                    totalBytes = entries.sumOf { it.size },
+                    allSelected = entries.all { it.isSelected }
+                )
+            }.sortedBy { it.folderKey }
     }
 
     fun handleIncomingBatch(
@@ -262,53 +189,6 @@ fun UploadScreen(
             }
         } catch (_: Exception) {}
         return name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "project.zip"
-    }
-
-    val replaceSingleFileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        val targetPath = entryPendingReplacePath
-        entryPendingReplacePath = null
-        if (uri != null && targetPath != null) {
-            scope.launch {
-                try {
-                    val replaced = withContext(Dispatchers.IO) {
-                        val stagingDir = File(
-                            appViewModel.repository.getIntakeStagingDir(),
-                            "rep_${System.currentTimeMillis()}"
-                        ).apply { mkdirs() }
-                        val outFile = File(stagingDir, "replaced.bin")
-                        var total = 0L
-                        context.contentResolver.openInputStream(uri)?.use { inp ->
-                            FileOutputStream(outFile).use { fos ->
-                                val buf = ByteArray(8192)
-                                var r: Int
-                                while (inp.read(buf).also { r = it } != -1) {
-                                    total += r
-                                    if (total > ZipExtractor.MAX_FILE_BYTES) {
-                                        outFile.delete()
-                                        throw IllegalStateException("Ukuran file pengganti melebihi batas 100 MB.")
-                                    }
-                                    fos.write(buf, 0, r)
-                                }
-                            }
-                        } ?: throw IllegalStateException("Tidak dapat membaca berkas pengganti")
-                        FileEntry(
-                            path = targetPath,
-                            contentBase64 = "",
-                            size = total,
-                            isSelected = true,
-                            rawRelativePath = targetPath,
-                            localStagingPath = outFile.absolutePath
-                        )
-                    }
-                    appViewModel.applyStagedEntriesMerge(listOf(replaced), replaceConflicts = true)
-                    toastController.showSuccess("Berkas $targetPath berhasil diganti!")
-                } catch (e: Exception) {
-                    toastController.showError("Gagal mengganti file: ${e.localizedMessage}")
-                }
-            }
-        }
     }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
@@ -533,7 +413,7 @@ fun UploadScreen(
                     color = palette.dark
                 )
                 ThinHighlightText(
-                    "Multi-import akumulatif · Smart Filter · Split Batch (+Bagian) · WorkManager WakeLock.",
+                    "Folder-only summary view · Staging Workspace Activity · Auto-Split Batch & WorkManager WakeLock.",
                     color = palette.textMuted
                 )
             }
@@ -1005,9 +885,9 @@ fun UploadScreen(
             }
         }
 
-        // Files to push Section Header & Controls (Directly inside main LazyColumn — no fixed-height nested scroll trap)
+        // "Files to push" Card — Folder Summaries Only + "Buka File Manager & Staging Lengkap" Button
         if (state.entries.isNotEmpty()) {
-            item(key = "files_preview_header") {
+            item(key = "files_preview_folder_summaries") {
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     border = BorderStroke(1.dp, palette.border),
@@ -1019,9 +899,7 @@ fun UploadScreen(
                 ) {
                     Column(modifier = Modifier.padding(18.dp)) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { appViewModel.updateUploader { it.copy(isFilesExpanded = !it.isFilesExpanded) } },
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
@@ -1029,368 +907,88 @@ fun UploadScreen(
                                 Text(
                                     text = "Files to push — ${chosenEntries.size} dari ${state.entries.size} (${ZipExtractor.formatSize(chosenTotalBytes)})",
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
+                                    fontSize = 14.sp,
                                     color = palette.dark
                                 )
-                                ThinHighlightText(
-                                    text = if (isSplitMode) "Mode Split Aktif: ceklis file/folder bersifat eksklusif per Bagian (B1/B2/...)."
-                                    else "Ketuk file untuk edit (async IO), atau centang folder/file untuk aksi massal.",
-                                    color = palette.textMuted
-                                )
+                                ThinHighlightText("Ringkasan folder staging · Ketuk untuk membuka file manager lengkap.", color = palette.textMuted)
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                TextButton(
-                                    onClick = {
-                                        appViewModel.clearAllStagedEntries()
-                                        toastController.showSuccess("Staging dibersihkan")
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    Text("Reset Staging", fontSize = 10.sp, color = MaterialTheme.colorScheme.error, maxLines = 1, softWrap = false)
-                                }
-                                Icon(
-                                    imageVector = if (state.isFilesExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                    contentDescription = if (state.isFilesExpanded) "Ciutkan Daftar File" else "Perluas Daftar File",
-                                    tint = palette.rose
-                                )
+                            TextButton(
+                                onClick = {
+                                    appViewModel.clearAllStagedEntries()
+                                    toastController.showSuccess("Staging dibersihkan")
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text("Reset", fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
                             }
                         }
 
-                        if (state.entries.size > 1000) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = palette.palePink,
-                                border = BorderStroke(1.dp, palette.rose.copy(alpha = 0.6f)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.Top
-                                ) {
-                                    Icon(Icons.Default.WarningAmber, contentDescription = null, tint = palette.rose, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    ThinHighlightText(
-                                        text = "Terdeteksi ${state.entries.size} berkas (>1.000). Gunakan fitur + Tambah Bagian (Split Batch) & Rate Limit Pacer ON agar upload aman dan stabil.",
-                                        fontSize = 10.sp,
-                                        color = palette.dark
-                                    )
-                                }
-                            }
-                        }
+                        Spacer(modifier = Modifier.height(10.dp))
 
-                        if (state.isFilesExpanded) {
-                            Spacer(modifier = Modifier.height(10.dp))
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    TextButton(
-                                        onClick = {
-                                            appViewModel.updateUploader { cur ->
-                                                if (cur.splitParts.isNotEmpty()) {
-                                                    val firstPart = cur.splitParts.first().partIndex
-                                                    val nextMap = cur.assignedPartByPath.toMutableMap()
-                                                    cur.entries.forEach { e ->
-                                                        if (!nextMap.containsKey(e.path)) nextMap[e.path] = firstPart
-                                                    }
-                                                    cur.copy(
-                                                        entries = cur.entries.map { it.copy(isSelected = true) },
-                                                        assignedPartByPath = nextMap
-                                                    )
-                                                } else {
-                                                    cur.copy(entries = cur.entries.map { it.copy(isSelected = true) })
-                                                }
-                                            }
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
-                                    ) {
-                                        Text("Pilih Semua", fontSize = 11.sp, color = palette.rose, maxLines = 1, softWrap = false)
-                                    }
-                                    TextButton(
-                                        onClick = {
-                                            appViewModel.updateUploader { cur ->
-                                                cur.copy(
-                                                    entries = cur.entries.map { it.copy(isSelected = false) },
-                                                    assignedPartByPath = emptyMap()
-                                                )
-                                            }
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
-                                    ) {
-                                        Text("Bersihkan", fontSize = 11.sp, color = palette.textMuted, maxLines = 1, softWrap = false)
-                                    }
-                                }
-
-                                OutlinedTextField(
-                                    value = state.searchFilter,
-                                    onValueChange = { q -> appViewModel.updateUploader { it.copy(searchFilter = q) } },
-                                    placeholder = { Text("🔍 Cari file...", fontSize = 11.sp) },
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(tokens.smallCornerRadius),
-                                    modifier = Modifier.width(145.dp)
-                                )
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                listOf(
-                                    "ALL" to "Semua (${state.entries.size})",
-                                    "SELECTED" to "Terpilih (${chosenEntries.size})",
-                                    "UNSELECTED" to "Belum Dipilih (${state.entries.size - chosenEntries.size})"
-                                ).forEach { (key, label) ->
-                                    FilterChip(
-                                        selected = stagingSelectionFilter == key,
-                                        onClick = { stagingSelectionFilter = key },
-                                        label = { Text(label, fontSize = 10.sp, maxLines = 1, softWrap = false) },
-                                        shape = RoundedCornerShape(tokens.smallCornerRadius)
-                                    )
-                                }
-                            }
-
-                            if (chosenEntries.isNotEmpty()) {
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            val removed = appViewModel.removeSelectedStagedEntries()
-                                            toastController.showSuccess("$removed berkas dihapus dari staging")
-                                        },
-                                        shape = RoundedCornerShape(10.dp),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(32.dp)
-                                    ) {
-                                        Icon(Icons.Default.DeleteSweep, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(14.dp))
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Hapus Terpilih (${chosenEntries.size})", fontSize = 10.sp, color = MaterialTheme.colorScheme.error, maxLines = 1, softWrap = false)
-                                    }
-
-                                    OutlinedButton(
-                                        onClick = { openStagedEntryAsync(chosenEntries.first()) },
-                                        shape = RoundedCornerShape(10.dp),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(32.dp)
-                                    ) {
-                                        Icon(Icons.Default.Edit, null, tint = palette.dark, modifier = Modifier.size(14.dp))
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Edit File", fontSize = 10.sp, color = palette.dark, maxLines = 1, softWrap = false)
-                                    }
-
-                                    if (chosenEntries.size == 1) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                entryPendingReplacePath = chosenEntries.first().path
-                                                replaceSingleFileLauncher.launch(arrayOf("*/*"))
-                                            },
-                                            shape = RoundedCornerShape(10.dp),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                            modifier = Modifier.height(32.dp)
-                                        ) {
-                                            Icon(Icons.Default.SwapHoriz, null, tint = palette.rose, modifier = Modifier.size(14.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Ganti File", fontSize = 10.sp, color = palette.dark, maxLines = 1, softWrap = false)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Virtualized Staging File Tree items flowing smoothly inside the single LazyColumn
-            if (state.isFilesExpanded && stagingRows.isEmpty()) {
-                item(key = "files_preview_empty_filter") {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = palette.cardBg.copy(alpha = 0.7f),
-                        border = BorderStroke(0.5.dp, palette.border),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(16.dp),
-                            contentAlignment = Alignment.Center
+                        // Primary Button to Open StagingFilesActivity
+                        Button(
+                            onClick = {
+                                context.startActivity(Intent(context, StagingFilesActivity::class.java))
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp)
+                                .testTag("open_staging_file_manager_btn")
                         ) {
-                            ThinHighlightText("Tidak ada berkas staging yang cocok dengan filter.", color = palette.textMuted)
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Buka File Manager & Staging Lengkap ⚡", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
-                    }
-                }
-            } else if (state.isFilesExpanded) {
-                items(stagingRows, key = { it.key }) { row ->
-                    when (row) {
-                        is StagingRowItem.FolderHeader -> {
-                            val folderKey = row.folderKey
-                            val entriesInFolder = row.entries
-                            val allFolderSelected = entriesInFolder.all { it.isSelected }
 
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = palette.palePink.copy(alpha = 0.55f),
-                                border = BorderStroke(0.5.dp, palette.border),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        if (isSplitMode) {
-                                            val firstPart = state.splitParts.first().partIndex
-                                            val allInFirst = entriesInFolder.all { state.assignedPartByPath[it.path] == firstPart }
-                                            appViewModel.assignFolderToPart(folderKey, firstPart, !allInFirst)
-                                        } else {
-                                            appViewModel.toggleStagedFolderSelection(folderKey, !allFolderSelected)
-                                        }
-                                    }
-                            ) {
-                                Row(
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        // Folder-only summary list (compact)
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            folderSummaries.forEach { summary ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = palette.cream.copy(alpha = 0.6f),
+                                    border = BorderStroke(0.5.dp, palette.border),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .clickable {
+                                            context.startActivity(Intent(context, StagingFilesActivity::class.java))
+                                        }
                                 ) {
-                                    if (!isSplitMode) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
                                         Checkbox(
-                                            checked = allFolderSelected,
+                                            checked = summary.allSelected,
                                             onCheckedChange = { checked ->
-                                                appViewModel.toggleStagedFolderSelection(folderKey, checked)
+                                                appViewModel.toggleStagedFolderSelection(summary.folderKey, checked)
                                             },
                                             modifier = Modifier.size(22.dp)
                                         )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                    }
-                                    Icon(Icons.Default.Folder, contentDescription = null, tint = palette.rose, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = if (folderKey.isEmpty()) "(root)" else "$folderKey/",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.dark,
-                                        modifier = Modifier.weight(1f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (isSplitMode) {
-                                        Row(
-                                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            state.splitParts.forEach { part ->
-                                                val allInThisPart = entriesInFolder.all { state.assignedPartByPath[it.path] == part.partIndex }
-                                                FilterChip(
-                                                    selected = allInThisPart,
-                                                    onClick = {
-                                                        appViewModel.assignFolderToPart(folderKey, part.partIndex, !allInThisPart)
-                                                    },
-                                                    label = { Text("B${part.partIndex}", fontSize = 9.sp, maxLines = 1, softWrap = false) },
-                                                    colors = FilterChipDefaults.filterChipColors(
-                                                        selectedContainerColor = palette.dark,
-                                                        selectedLabelColor = palette.cream
-                                                    ),
-                                                    modifier = Modifier.height(26.dp)
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        Text("${entriesInFolder.size}", fontSize = 10.sp, color = palette.textMuted)
-                                    }
-                                }
-                            }
-                        }
-
-                        is StagingRowItem.FileRow -> {
-                            val entry = row.entry
-                            val assignedPart = state.assignedPartByPath[entry.path]
-                            val isGarbage = entry.path in garbageScan.garbagePaths
-                            val isOverLimit = entry.path in garbageScan.overLimitPaths
-
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = palette.cardBg.copy(alpha = 0.85f),
-                                border = BorderStroke(0.5.dp, if (isOverLimit) MaterialTheme.colorScheme.error.copy(alpha = 0.5f) else palette.border.copy(alpha = 0.6f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 12.dp)
-                                    .clickable { openStagedEntryAsync(entry) }
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (!isSplitMode) {
-                                        Checkbox(
-                                            checked = entry.isSelected,
-                                            onCheckedChange = { checked ->
-                                                appViewModel.toggleStagedEntrySelection(entry.path, checked)
-                                            },
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                    }
-
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = entry.path.substringAfterLast('/'),
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp,
-                                            color = palette.dark,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (isGarbage || isOverLimit) {
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Icon(Icons.Default.Folder, contentDescription = null, tint = palette.rose, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = if (isOverLimit) "HTTP 422 Risk (>=50MB)" else "Build Sampah",
-                                                fontSize = 9.sp,
-                                                color = if (isOverLimit) MaterialTheme.colorScheme.error else palette.rose,
-                                                fontWeight = FontWeight.SemiBold
+                                                text = if (summary.folderKey.isEmpty()) "(root)" else "${summary.folderKey}/",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = palette.dark,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
+                                            ThinHighlightText("${summary.fileCount} file · ${ZipExtractor.formatSize(summary.totalBytes)}")
                                         }
-                                    }
-
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = ZipExtractor.formatSize(entry.size),
-                                        fontSize = 10.sp,
-                                        color = palette.textMuted
-                                    )
-
-                                    if (isSplitMode) {
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Row(
-                                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                                        ) {
-                                            state.splitParts.forEach { part ->
-                                                val isAssignedHere = assignedPart == part.partIndex
-                                                FilterChip(
-                                                    selected = isAssignedHere,
-                                                    onClick = {
-                                                        appViewModel.assignEntryToPart(entry.path, part.partIndex, !isAssignedHere)
-                                                    },
-                                                    label = { Text("B${part.partIndex}", fontSize = 9.sp, maxLines = 1, softWrap = false) },
-                                                    colors = FilterChipDefaults.filterChipColors(
-                                                        selectedContainerColor = palette.dark,
-                                                        selectedLabelColor = palette.cream
-                                                    ),
-                                                    modifier = Modifier
-                                                        .height(26.dp)
-                                                        .testTag("assign_b${part.partIndex}_${entry.path}")
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Icon(Icons.Default.Edit, contentDescription = "Inspect", tint = palette.rose, modifier = Modifier.size(14.dp))
+                                        Icon(Icons.Default.ChevronRight, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(16.dp))
                                     }
                                 }
                             }
@@ -1400,7 +998,7 @@ fun UploadScreen(
             }
         }
 
-        // Repository Target Configuration + Multi-Part Split Batch (+ Tambah Bagian)
+        // Repository Target Configuration + Auto-Split Batch Toggle & Split Uploader
         item(key = "upload_repo_config") {
             Surface(
                 shape = RoundedCornerShape(24.dp),
@@ -1417,7 +1015,7 @@ fun UploadScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Konfigurasi Repositori Target", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = palette.dark)
-                            ThinHighlightText("Auto-init repo baru, Split Batch berurutan & checkpoint SQLite.")
+                            ThinHighlightText("Auto-init repo baru, Auto-Split Batch & checkpoint SQLite.")
                         }
                         IconButton(
                             onClick = {
@@ -1443,12 +1041,13 @@ fun UploadScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Split Batch Controls Bar (+ Tambah Bagian & Auto-Split)
+                    // Auto-Split Batch Toggle & Manual Split Button
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedButton(
                             onClick = {
@@ -1461,9 +1060,7 @@ fun UploadScreen(
                             shape = RoundedCornerShape(14.dp),
                             border = BorderStroke(1.dp, palette.rose),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .height(36.dp)
-                                .testTag("add_split_part_btn")
+                            modifier = Modifier.height(36.dp)
                         ) {
                             Icon(Icons.Default.Add, contentDescription = null, tint = palette.rose, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(4.dp))
@@ -1477,35 +1074,27 @@ fun UploadScreen(
                             )
                         }
 
-                        if (isSplitMode) {
-                            Button(
-                                onClick = {
-                                    val dist = appViewModel.autoSplitStagedFiles()
-                                    if (dist.isEmpty()) {
-                                        toastController.showError("Belum ada file di staging untuk dibagi rata.")
-                                    } else {
-                                        val summary = dist.entries.joinToString(", ") { "B${it.key}: ${it.value}" }
-                                        toastController.showSuccess("Dibagi rata otomatis ($summary)")
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
-                                shape = RoundedCornerShape(14.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                modifier = Modifier
-                                    .height(36.dp)
-                                    .testTag("auto_split_btn")
-                            ) {
-                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Bagi Rata Otomatis", fontSize = 11.sp, maxLines = 1, softWrap = false)
-                            }
+                        // Auto-Split Toggle / Button
+                        Button(
+                            onClick = {
+                                // Auto-split into batches of 25 files or 5MB
+                                appViewModel.autoSplitStagedFiles()
+                                toastController.showSuccess("Auto-Split Batch aktif (25 file / 5MB per batch)!")
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.height(36.dp).testTag("auto_split_batch_btn")
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Auto-Split Batch (25 file / 5MB)", fontSize = 11.sp, maxLines = 1, softWrap = false)
                         }
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
 
                     if (!isSplitMode) {
-                        // Single-Target Mode (100% Preserved)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(
                                 selected = state.repoMode == "new",
@@ -1730,14 +1319,14 @@ fun UploadScreen(
                             }
                         }
                     } else {
-                        // Multi-Part Split Batch Cards
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             state.splitParts.forEach { part ->
-                                val stats = partStatsByIndex[part.partIndex] ?: (0 to 0L)
+                                val entryByPath = state.entries.associateBy { it.path }
+                                val filesInPart = state.assignedPartByPath.entries.filter { it.value == part.partIndex }.mapNotNull { entryByPath[it.key] }
                                 SplitBatchPartCard(
                                     part = part,
-                                    fileCount = stats.first,
-                                    totalBytes = stats.second,
+                                    fileCount = filesInPart.size,
+                                    totalBytes = filesInPart.sumOf { it.size },
                                     existingRepos = state.existingRepos,
                                     canRemove = part.partIndex >= 2,
                                     onUpdate = { transform -> appViewModel.updateSplitPart(part.partIndex, transform) },
@@ -1770,7 +1359,6 @@ fun UploadScreen(
 
                     Spacer(modifier = Modifier.height(18.dp))
 
-                    // Push Button triggering WorkManager Background Worker (Single or Sequential Split Batch)
                     val canStartSingle = !state.isUploading && chosenEntries.isNotEmpty() && (state.repoMode != "new" || isRepoNameValid)
                     val canStartSplit = !state.isUploading && state.assignedPartByPath.isNotEmpty()
 
@@ -1829,175 +1417,6 @@ fun UploadScreen(
         }
     }
 
-    // Conflict Path Resolution Dialog for Accumulative Multi-Import
-    if (pendingConflictBatch != null) {
-        val batch = pendingConflictBatch!!
-        AlertDialog(
-            onDismissRequest = { pendingConflictBatch = null },
-            title = { Text("Konflik Path Ditemukan", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.dark) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "${batch.conflictingPaths.size} berkas dari sumber baru memiliki path yang sudah ada di staging.",
-                        fontSize = 12.sp,
-                        color = palette.textDark
-                    )
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 150.dp)
-                            .verticalScroll(rememberScrollState())
-                            .background(palette.cream, RoundedCornerShape(10.dp))
-                            .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        batch.conflictingPaths.take(30).forEach { p ->
-                            Text(p, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = palette.rose, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    ThinHighlightText("Pilih apakah berkas yang bentrok akan ditimpa versi baru atau dilewati.", color = palette.textMuted)
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        pendingConflictBatch = null
-                        val (added, replaced) = appViewModel.applyStagedEntriesMerge(
-                            incoming = batch.entries,
-                            replaceConflicts = true,
-                            archiveName = batch.archiveName,
-                            folderName = batch.folderName,
-                            sourceModeName = batch.sourceModeName
-                        )
-                        toastController.showSuccess("+$added baru, $replaced ditimpa di staging!")
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream)
-                ) {
-                    Text("Timpa (Replace)")
-                }
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(onClick = { pendingConflictBatch = null }) {
-                        Text("Batal", color = palette.textMuted)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            pendingConflictBatch = null
-                            val (added, _) = appViewModel.applyStagedEntriesMerge(
-                                incoming = batch.entries,
-                                replaceConflicts = false,
-                                archiveName = batch.archiveName,
-                                folderName = batch.folderName,
-                                sourceModeName = batch.sourceModeName
-                            )
-                            toastController.showSuccess("+$added berkas baru ditambahkan (${batch.conflictingPaths.size} duplikat dilewati)")
-                        }
-                    ) {
-                        Text("Lewati Duplikat")
-                    }
-                }
-            },
-            shape = RoundedCornerShape(20.dp),
-            containerColor = palette.cardBg
-        )
-    }
-
-    // Universal Editor for staged file (<= 6 MB) loaded asynchronously off Main Thread
-    if (stagedEditorPayload != null) {
-        val (target, initialBytes) = stagedEditorPayload!!
-        UniversalFileEditorDialog(
-            fileName = target.path.substringAfterLast('/'),
-            filePath = "Staging/${target.path}",
-            initialBytes = initialBytes,
-            allowRemoteCommit = false,
-            onDismiss = { stagedEditorPayload = null },
-            onSaveBytes = { updatedBytes, _ ->
-                scope.launch {
-                    withContext(Dispatchers.IO) {
-                        val stagingPath = target.localStagingPath
-                        if (!stagingPath.isNullOrBlank()) {
-                            runCatching { File(stagingPath).writeBytes(updatedBytes) }
-                        }
-                    }
-                    val encoded = if (target.localStagingPath.isNullOrBlank()) {
-                        Base64.encodeToString(updatedBytes, Base64.NO_WRAP)
-                    } else {
-                        ""
-                    }
-                    appViewModel.updateUploader { cur ->
-                        cur.copy(
-                            entries = cur.entries.map {
-                                if (it.path == target.path) it.copy(contentBase64 = encoded, size = updatedBytes.size.toLong())
-                                else it
-                            },
-                            totalStagedBytes = cur.entries.sumOf {
-                                if (it.path == target.path) updatedBytes.size.toLong() else it.size
-                            }
-                        )
-                    }
-                    stagedEditorPayload = null
-                    toastController.showSuccess("Berkas staging ${target.path} diperbarui")
-                }
-            }
-        )
-    }
-
-    // Streaming-safe Inspector for Large Files (> 6 MB)
-    if (largeBinaryEntryToInspect != null) {
-        val target = largeBinaryEntryToInspect!!
-        val isZipOrApk = target.path.endsWith(".zip", true) ||
-            target.path.endsWith(".apk", true) ||
-            target.path.endsWith(".jar", true)
-        var innerArchiveList by remember(target) { mutableStateOf<List<ZipInspectEntry>>(emptyList()) }
-
-        LaunchedEffect(target) {
-            val stagingPath = target.localStagingPath
-            if (isZipOrApk && !stagingPath.isNullOrBlank()) {
-                innerArchiveList = withContext(Dispatchers.IO) {
-                    ZipExtractor.inspectZipFile(File(stagingPath))
-                }
-            }
-        }
-
-        AlertDialog(
-            onDismissRequest = { largeBinaryEntryToInspect = null },
-            title = { Text("Inspektur Berkas Besar", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(target.path, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.dark)
-                    ThinHighlightText("Ukuran: ${ZipExtractor.formatSize(target.size)} · Mode Streaming Disk (aman tanpa muat penuh ke RAM)")
-                    if (isZipOrApk && innerArchiveList.isNotEmpty()) {
-                        ThinHighlightText("Daftar isi arsip (${innerArchiveList.size} entri):")
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 220.dp)
-                                .verticalScroll(rememberScrollState())
-                                .background(palette.cream, RoundedCornerShape(10.dp))
-                                .padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            innerArchiveList.take(200).forEach { entry ->
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(entry.path, fontFamily = FontFamily.Monospace, fontSize = 10.sp, modifier = Modifier.weight(1f), maxLines = 1)
-                                    Text(ZipExtractor.formatSize(entry.size), fontSize = 10.sp, color = palette.textMuted)
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(onClick = { largeBinaryEntryToInspect = null }, colors = ButtonDefaults.buttonColors(containerColor = palette.dark)) {
-                    Text("Tutup")
-                }
-            },
-            shape = RoundedCornerShape(20.dp),
-            containerColor = palette.cardBg
-        )
-    }
-
     // Modal: Confirmation for Single Background Push
     if (showCommitConfirmDialog) {
         val targetName = if (state.repoMode == "new") normalizedRepoName else state.selectedExistingRepo?.fullName ?: "repo"
@@ -2012,15 +1431,13 @@ fun UploadScreen(
 
     // Modal: Confirmation for Sequential Split Batch Push
     if (showSplitCommitConfirmDialog) {
-        val activeParts = state.splitParts.filter { (partStatsByIndex[it.partIndex]?.first ?: 0) > 0 }
-        val summaryLines = activeParts.joinToString("\n") { p ->
-            val st = partStatsByIndex[p.partIndex] ?: (0 to 0L)
-            val repoLabel = if (p.repoMode == "new") p.repoName else (p.selectedExistingRepo?.fullName ?: state.selectedExistingRepo?.fullName ?: "-")
-            "• Bagian ${p.partIndex}: ${st.first} file (${ZipExtractor.formatSize(st.second)}) -> $repoLabel [${p.branchName}]"
+        val activeParts = state.splitParts.filter { part ->
+            val entryByPath = state.entries.associateBy { it.path }
+            state.assignedPartByPath.entries.any { it.value == part.partIndex && entryByPath.containsKey(it.key) }
         }
         UniversalConfirmDialog(
             title = "Konfirmasi Split Batch Berurutan",
-            message = "WorkManager akan mem-push ${activeParts.size} bagian secara berurutan (Bagian 1 selesai baru lanjut Bagian 2):\n\n$summaryLines",
+            message = "WorkManager akan mem-push ${activeParts.size} bagian secara berurutan di latar belakang.",
             confirmText = "Jalankan Berurutan",
             onConfirm = { executeSplitBackgroundPush() },
             onDismiss = { showSplitCommitConfirmDialog = false }
@@ -2074,6 +1491,14 @@ fun UploadScreen(
         )
     }
 }
+
+private data class FolderSummaryItem(
+    val folderKey: String,
+    val entries: List<FileEntry>,
+    val fileCount: Int,
+    val totalBytes: Long,
+    val allSelected: Boolean
+)
 
 @Composable
 private fun SplitBatchPartCard(

@@ -198,8 +198,24 @@ interface GitHubApiService {
         @Query("per_page") perPage: Int = 30
     ): WorkflowRunsResponse
 
+    @GET("repos/{owner}/{repo}/actions/workflows")
+    suspend fun getRepoWorkflows(
+        @Header("Authorization") auth: String,
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Query("per_page") perPage: Int = 50
+    ): RepoWorkflowsResponse
+
     @POST("repos/{owner}/{repo}/actions/runs/{run_id}/rerun")
     suspend fun rerunWorkflow(
+        @Header("Authorization") auth: String,
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Path("run_id") runId: Long
+    ): Response<Unit>
+
+    @POST("repos/{owner}/{repo}/actions/runs/{run_id}/cancel")
+    suspend fun cancelWorkflowRun(
         @Header("Authorization") auth: String,
         @Path("owner") owner: String,
         @Path("repo") repo: String,

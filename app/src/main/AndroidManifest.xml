@@ -40,6 +40,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".StagingFilesActivity"
+            android:exported="false"
+            android:theme="@style/Theme.XIYUUploader"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- WorkManager Foreground Service Declaration for Android 14+ dataSync compliance -->
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"

@@ -76,6 +76,7 @@ fun UniversalFileEditorDialog(
     initialBytes: ByteArray,
     allowRemoteCommit: Boolean = true,
     isSaving: Boolean = false,
+    onRunWorkflow: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSaveBytes: (newBytes: ByteArray, commitMessage: String) -> Unit
 ) {
@@ -302,6 +303,22 @@ fun UniversalFileEditorDialog(
                             modifier = Modifier.height(30.dp)
                         ) {
                             Text("Paksa Edit Teks", fontSize = 10.sp, color = palette.rose)
+                        }
+                    }
+                    if (onRunWorkflow != null) {
+                        Button(
+                            onClick = onRunWorkflow,
+                            enabled = !isSaving,
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .testTag("editor_run_workflow_btn")
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Run Workflow", fontSize = 10.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

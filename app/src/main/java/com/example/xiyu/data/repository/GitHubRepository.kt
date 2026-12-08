@@ -890,34 +890,52 @@ jobs:
         throw IllegalStateException("Berkas asset tidak ditemukan: ${asset.displayName}")
     }
 
+    // In-memory demo run mutations so Demo Mode reflects Run / Cancel / Re-run actions
+    private val demoAddedRuns = mutableListOf<WorkflowRun>()
+    private val demoCancelledIds = mutableSetOf<Long>()
+
     // Actions Workflows, Build Logs, Jobs & Artifacts
     suspend fun getWorkflowRuns(owner: String, repo: String): Result<List<WorkflowRun>> = withContext(Dispatchers.IO) {
         val currentToken = _token.value
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
-            return@withContext Result.success(
-                listOf(
-                    WorkflowRun(
-                        id = 1001,
-                        name = "Android CI Build & Log Monitor",
-                        headBranch = "main",
-                        status = "completed",
-                        conclusion = "success",
-                        htmlUrl = "https://github.com/$owner/$repo/actions/runs/1001",
-                        createdAt = "2026-11-19T08:10:00Z",
-                        updatedAt = "2026-11-19T08:12:48Z"
-                    ),
-                    WorkflowRun(
-                        id = 1002,
-                        name = "Android CI Build & Log Monitor",
-                        headBranch = "feature/folder-upload",
-                        status = "completed",
-                        conclusion = "failure",
-                        htmlUrl = "https://github.com/$owner/$repo/actions/runs/1002",
-                        createdAt = "2026-11-19T07:45:00Z",
-                        updatedAt = "2026-11-19T07:46:19Z"
-                    )
+            val baseRuns = listOf(
+                WorkflowRun(
+                    id = 1003,
+                    name = "Android CI Build & Log Monitor",
+                    headBranch = "main",
+                    status = "in_progress",
+                    conclusion = null,
+                    htmlUrl = "https://github.com/$owner/$repo/actions/runs/1003",
+                    createdAt = "2026-11-19T08:20:00Z",
+                    updatedAt = null
+                ),
+                WorkflowRun(
+                    id = 1001,
+                    name = "Android CI Build & Log Monitor",
+                    headBranch = "main",
+                    status = "completed",
+                    conclusion = "success",
+                    htmlUrl = "https://github.com/$owner/$repo/actions/runs/1001",
+                    createdAt = "2026-11-19T08:10:00Z",
+                    updatedAt = "2026-11-19T08:12:48Z"
+                ),
+                WorkflowRun(
+                    id = 1002,
+                    name = "Android CI Build & Log Monitor",
+                    headBranch = "feature/folder-upload",
+                    status = "completed",
+                    conclusion = "failure",
+                    htmlUrl = "https://github.com/$owner/$repo/actions/runs/1002",
+                    createdAt = "2026-11-19T07:45:00Z",
+                    updatedAt = "2026-11-19T07:46:19Z"
                 )
             )
+            val combined = (demoAddedRuns + baseRuns).map { r ->
+                if (demoCancelledIds.contains(r.id)) {
+                    r.copy(status = "completed", conclusion = "cancelled")
+                } else r
+            }
+            return@withContext Result.success(combined)
         }
         try {
             val authHeader = "Bearer $currentToken"
@@ -926,6 +944,51 @@ jobs:
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    suspend fun getRepoWorkflowFiles(
+        owner: String,
+        repo: String,
+        branch: String? = null
+    ): Result<List<RepoContentItem>> = withContext(Dispatchers.IO) {
+        val currentToken = _token.value
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            return@withContext Result.success(
+                listOf(
+                    RepoContentItem("build.yml", ".github/workflows/build.yml", "f0003", 1040, "file"),
+                    RepoContentItem("release.yml", ".github/workflows/release.yml", "f0004", 980, "file")
+                )
+            )
+        }
+        val collected = linkedMapOf<String, RepoContentItem>()
+        try {
+            val contentsRes = getContents(owner, repo, ".github/workflows", branch)
+            contentsRes.getOrNull()?.forEach { item ->
+                if (item.type == "file" && (item.name.endsWith(".yml", true) || item.name.endsWith(".yaml", true))) {
+                    collected[item.path] = item
+                }
+            }
+        } catch (_: Exception) {}
+
+        // Also query /actions/workflows in case branch contents missed or to enrich metadata
+        try {
+            val authHeader = "Bearer $currentToken"
+            val wfResp = api.getRepoWorkflows(authHeader, owner, repo)
+            wfResp.workflows.forEach { wf ->
+                val cleanPath = wf.path.trimStart('/')
+                if ((cleanPath.endsWith(".yml", true) || cleanPath.endsWith(".yaml", true)) && !collected.containsKey(cleanPath)) {
+                    collected[cleanPath] = RepoContentItem(
+                        name = cleanPath.substringAfterLast('/'),
+                        path = cleanPath,
+                        sha = "",
+                        size = 0L,
+                        type = "file"
+                    )
+                }
+            }
+        } catch (_: Exception) {}
+
+        Result.success(collected.values.sortedBy { it.name.lowercase() })
     }
 
     suspend fun getWorkflowJobs(owner: String, repo: String, runId: Long): Result<List<WorkflowJob>> = withContext(Dispatchers.IO) {
@@ -1105,13 +1168,42 @@ jobs:
     suspend fun rerunWorkflow(owner: String, repo: String, runId: Long): Result<Boolean> = withContext(Dispatchers.IO) {
         val currentToken = _token.value
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            demoCancelledIds.remove(runId)
             dbHelper.addInMemoryLog("POST", "/repos/$owner/$repo/actions/runs/$runId/rerun (demo)", 201, 20, "Re-run triggered")
             return@withContext Result.success(true)
         }
         try {
             val authHeader = "Bearer $currentToken"
             val resp = api.rerunWorkflow(authHeader, owner, repo, runId)
-            Result.success(resp.isSuccessful)
+            if (resp.isSuccessful) {
+                dbHelper.addInMemoryLog("POST", "/repos/$owner/$repo/actions/runs/$runId/rerun", resp.code(), 30, "Re-run triggered")
+                Result.success(true)
+            } else {
+                val errBody = runCatching { resp.errorBody()?.string().orEmpty() }.getOrDefault("")
+                Result.failure(Exception("Gagal re-run workflow (HTTP ${resp.code()})${if (errBody.isNotBlank()) ": $errBody" else ""}"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun cancelWorkflowRun(owner: String, repo: String, runId: Long): Result<Boolean> = withContext(Dispatchers.IO) {
+        val currentToken = _token.value
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            demoCancelledIds.add(runId)
+            dbHelper.addInMemoryLog("POST", "/repos/$owner/$repo/actions/runs/$runId/cancel (demo)", 202, 20, "Workflow run cancelled")
+            return@withContext Result.success(true)
+        }
+        try {
+            val authHeader = "Bearer $currentToken"
+            val resp = api.cancelWorkflowRun(authHeader, owner, repo, runId)
+            if (resp.isSuccessful) {
+                dbHelper.addInMemoryLog("POST", "/repos/$owner/$repo/actions/runs/$runId/cancel", resp.code(), 30, "Workflow run cancelled")
+                Result.success(true)
+            } else {
+                val errBody = runCatching { resp.errorBody()?.string().orEmpty() }.getOrDefault("")
+                Result.failure(Exception("Gagal membatalkan workflow (HTTP ${resp.code()})${if (errBody.isNotBlank()) ": $errBody" else ""}"))
+            }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1128,6 +1220,20 @@ jobs:
         val cleanRef = ref.trim().ifBlank { "main" }
 
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            val newId = System.currentTimeMillis() % 100000L + 2000L
+            demoAddedRuns.add(
+                0,
+                WorkflowRun(
+                    id = newId,
+                    name = cleanWorkflowId.removeSuffix(".yml").removeSuffix(".yaml"),
+                    headBranch = cleanRef,
+                    status = "in_progress",
+                    conclusion = null,
+                    htmlUrl = "https://github.com/$owner/$repo/actions/runs/$newId",
+                    createdAt = java.time.Instant.now().toString(),
+                    updatedAt = null
+                )
+            )
             dbHelper.addInMemoryLog(
                 "POST",
                 "/repos/$owner/$repo/actions/workflows/$cleanWorkflowId/dispatches (demo)",

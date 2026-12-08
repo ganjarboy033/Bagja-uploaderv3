@@ -78,6 +78,7 @@ fun CiCdMonitorScreen(
     var runStatusFilter by remember { mutableStateOf("ALL") }
 
     var showGenerateWorkflowDialog by remember { mutableStateOf(false) }
+    var showRunWorkflowDialog by remember { mutableStateOf(false) }
     var releaseSourceRun by remember { mutableStateOf<WorkflowRun?>(null) }
     var isScanningRepos by remember { mutableStateOf(false) }
 
@@ -98,7 +99,9 @@ fun CiCdMonitorScreen(
     }
     val successCount = state.runs.count { it.conclusion == "success" }
     val failCount = state.runs.count { it.conclusion == "failure" }
-    val activeCount = state.runs.count { it.status == "queued" || it.status == "in_progress" }
+    val activeCount = state.runs.count {
+        it.status == "queued" || it.status == "in_progress" || it.status == "waiting" || it.status == "pending"
+    }
 
     val filteredRuns = remember(state.runs, selectedWorkflowFilter, runSearchQuery, runStatusFilter) {
         val q = runSearchQuery.trim()
@@ -106,7 +109,7 @@ fun CiCdMonitorScreen(
             val matchesWorkflow = selectedWorkflowFilter == "ALL" || run.name == selectedWorkflowFilter
             val isSuccess = run.conclusion == "success"
             val isFailure = run.conclusion == "failure"
-            val isActive = run.status == "queued" || run.status == "in_progress"
+            val isActive = run.status == "queued" || run.status == "in_progress" || run.status == "waiting" || run.status == "pending"
             val matchesStatus = when (runStatusFilter) {
                 "SUCCESS" -> isSuccess
                 "FAILURE" -> isFailure
@@ -226,22 +229,37 @@ fun CiCdMonitorScreen(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Button(
-                        onClick = { showGenerateWorkflowDialog = true },
+                        onClick = { showRunWorkflowDialog = true },
                         enabled = selectedRepo != null,
                         colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
                         shape = RoundedCornerShape(tokens.smallCornerRadius),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         modifier = Modifier
-                            .weight(1.3f)
+                            .weight(1.15f)
+                            .height(42.dp)
+                            .testTag("cicd_run_workflow_btn")
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Run Workflow", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+
+                    OutlinedButton(
+                        onClick = { showGenerateWorkflowDialog = true },
+                        enabled = selectedRepo != null,
+                        shape = RoundedCornerShape(tokens.smallCornerRadius),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
                             .height(42.dp)
                             .testTag("generate_workflow_btn")
                     ) {
-                        Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Gen Workflow", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        Icon(Icons.Default.AutoFixHigh, contentDescription = null, tint = palette.rose, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Gen YAML", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark, maxLines = 1, softWrap = false)
                     }
 
                     OutlinedButton(
@@ -252,14 +270,14 @@ fun CiCdMonitorScreen(
                         },
                         enabled = selectedRepo != null,
                         shape = RoundedCornerShape(tokens.smallCornerRadius),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(0.85f)
                             .height(42.dp)
                             .testTag("cicd_secrets_shortcut_btn")
                     ) {
-                        Icon(Icons.Default.Key, contentDescription = null, tint = palette.rose, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(Icons.Default.Key, contentDescription = null, tint = palette.rose, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text("Secrets", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark, maxLines = 1, softWrap = false)
                     }
                 }
@@ -327,9 +345,30 @@ fun CiCdMonitorScreen(
             }
         } else {
             items(filteredRuns, key = { it.id }) { run ->
+                val isActiveRun = run.status == "queued" || run.status == "in_progress" || run.status == "waiting" || run.status == "pending"
                 CiCdRunCard(
                     run = run,
+                    isCancelling = state.cancellingRunId == run.id,
+                    isRerunning = state.rerunningRunId == run.id,
                     onClick = { appViewModel.openCiCdRunDetail(run) },
+                    onCancel = if (isActiveRun) {
+                        {
+                            appViewModel.cancelCiCdRun(
+                                runId = run.id,
+                                onError = { toastController.showError(it) },
+                                onSuccess = { toastController.showSuccess("Workflow run #${run.id} dibatalkan!") }
+                            )
+                        }
+                    } else null,
+                    onRerun = if (!isActiveRun) {
+                        {
+                            appViewModel.rerunCiCdRun(
+                                runId = run.id,
+                                onError = { toastController.showError(it) },
+                                onSuccess = { toastController.showSuccess("Re-run workflow #${run.id} dimulai!") }
+                            )
+                        }
+                    } else null,
                     onMakeRelease = if (run.conclusion == "success") {
                         { releaseSourceRun = run }
                     } else null
@@ -349,6 +388,10 @@ fun CiCdMonitorScreen(
             owner = selectedRepo.fullName.substringBefore('/'),
             repoName = selectedRepo.name,
             run = state.selectedRun!!,
+            onOpenRunLatest = {
+                appViewModel.closeCiCdRunDetail()
+                showRunWorkflowDialog = true
+            },
             onDismiss = { appViewModel.closeCiCdRunDetail() }
         )
     }
@@ -369,6 +412,16 @@ fun CiCdMonitorScreen(
             appViewModel = appViewModel,
             repo = selectedRepo,
             onDismiss = { showGenerateWorkflowDialog = false }
+        )
+    }
+
+    // Run Existing / Custom Workflow Dialog (workflow_dispatch on latest branch commit)
+    if (showRunWorkflowDialog && selectedRepo != null) {
+        RunWorkflowDialog(
+            appViewModel = appViewModel,
+            repo = selectedRepo,
+            initialBranch = selectedRepo.defaultBranch.ifBlank { "main" },
+            onDismiss = { showRunWorkflowDialog = false }
         )
     }
 }
@@ -1325,24 +1378,31 @@ private fun WorkflowQuickChip(
 @Composable
 private fun CiCdRunCard(
     run: WorkflowRun,
+    isCancelling: Boolean = false,
+    isRerunning: Boolean = false,
     onClick: () -> Unit,
+    onCancel: (() -> Unit)? = null,
+    onRerun: (() -> Unit)? = null,
     onMakeRelease: (() -> Unit)? = null
 ) {
     val palette = LocalKruzenPalette.current
     val tokens = LocalKruzenUiTokens.current
     val isSuccess = run.conclusion == "success"
     val isFailure = run.conclusion == "failure"
-    val isActive = run.status == "queued" || run.status == "in_progress"
+    val isCancelled = run.conclusion == "cancelled"
+    val isActive = run.status == "queued" || run.status == "in_progress" || run.status == "waiting" || run.status == "pending"
 
     val statusLabel = when {
         isSuccess -> "Success"
         isFailure -> "Failed"
-        isActive -> "In Progress"
+        isCancelled -> "Cancelled"
+        isActive -> if (run.status == "queued") "Queued" else "In Progress"
         else -> (run.conclusion ?: run.status ?: "Completed").replaceFirstChar { it.uppercase() }
     }
     val statusColor = when {
         isSuccess -> Color(0xFF16A34A)
         isFailure -> Color(0xFFDC2626)
+        isCancelled -> Color(0xFF6B7280)
         else -> Color(0xFFD97706)
     }
     val durationText = remember(run.createdAt, run.updatedAt, run.status) {
@@ -1366,6 +1426,7 @@ private fun CiCdRunCard(
                     imageVector = when {
                         isSuccess -> Icons.Default.CheckCircle
                         isFailure -> Icons.Default.Cancel
+                        isCancelled -> Icons.Default.DoNotDisturbOn
                         else -> Icons.Default.HourglassBottom
                     },
                     contentDescription = statusLabel,
@@ -1394,23 +1455,74 @@ private fun CiCdRunCard(
                 Icon(Icons.Default.ChevronRight, contentDescription = "Buka Detail", tint = palette.rose)
             }
 
-            if (onMakeRelease != null) {
+            if (onCancel != null || onRerun != null || onMakeRelease != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    OutlinedButton(
-                        onClick = onMakeRelease,
-                        shape = RoundedCornerShape(tokens.smallCornerRadius),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier
-                            .height(32.dp)
-                            .testTag("make_release_from_run_${run.id}")
-                    ) {
-                        Icon(Icons.Default.NewReleases, contentDescription = null, tint = Color(0xFF16A34A), modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text("Jadikan Release (Auto-APK)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.dark)
+                    if (onCancel != null) {
+                        OutlinedButton(
+                            onClick = onCancel,
+                            enabled = !isCancelling,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.7f)),
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .height(32.dp)
+                                .testTag("cancel_run_btn_${run.id}")
+                        ) {
+                            if (isCancelling) {
+                                CircularProgressIndicator(color = MaterialTheme.colorScheme.error, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Membatalkan...", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                            } else {
+                                Icon(Icons.Default.StopCircle, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Cancel Workflow", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+
+                    if (onRerun != null) {
+                        OutlinedButton(
+                            onClick = onRerun,
+                            enabled = !isRerunning,
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .height(32.dp)
+                                .testTag("rerun_run_btn_${run.id}")
+                        ) {
+                            if (isRerunning) {
+                                CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Memicu...", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.dark)
+                            } else {
+                                Icon(Icons.Default.Replay, contentDescription = null, tint = palette.rose, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Re-run", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.dark)
+                            }
+                        }
+                    }
+
+                    if (onMakeRelease != null) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        OutlinedButton(
+                            onClick = onMakeRelease,
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .height(32.dp)
+                                .testTag("make_release_from_run_${run.id}")
+                        ) {
+                            Icon(Icons.Default.NewReleases, contentDescription = null, tint = Color(0xFF16A34A), modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Jadikan Release (Auto-APK)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.dark)
+                        }
                     }
                 }
             }
@@ -1569,6 +1681,7 @@ private fun CiCdRunDetailDialog(
     owner: String,
     repoName: String,
     run: WorkflowRun,
+    onOpenRunLatest: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val palette = LocalKruzenPalette.current
@@ -1652,6 +1765,80 @@ private fun CiCdRunDetailDialog(
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Default.Close, contentDescription = "Tutup", tint = palette.dark)
+                    }
+                }
+
+                // Quick Run Control Bar (Cancel / Re-run / Run Latest Commit)
+                val isRunActive = run.status == "queued" || run.status == "in_progress" || run.status == "waiting" || run.status == "pending"
+                val isCancellingThis = state.cancellingRunId == run.id
+                val isRerunningThis = state.rerunningRunId == run.id
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isRunActive) {
+                        OutlinedButton(
+                            onClick = {
+                                appViewModel.cancelCiCdRun(
+                                    runId = run.id,
+                                    onError = { toastController.showError(it) },
+                                    onSuccess = { toastController.showSuccess("Workflow run #${run.id} dibatalkan!") }
+                                )
+                            },
+                            enabled = !isCancellingThis,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(34.dp).testTag("detail_cancel_run_btn")
+                        ) {
+                            if (isCancellingThis) {
+                                CircularProgressIndicator(color = MaterialTheme.colorScheme.error, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(5.dp))
+                            } else {
+                                Icon(Icons.Default.StopCircle, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                            }
+                            Text("Cancel Workflow", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                appViewModel.rerunCiCdRun(
+                                    runId = run.id,
+                                    onError = { toastController.showError(it) },
+                                    onSuccess = { toastController.showSuccess("Re-run run #${run.id} dimulai!") }
+                                )
+                            },
+                            enabled = !isRerunningThis,
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(34.dp).testTag("detail_rerun_run_btn")
+                        ) {
+                            if (isRerunningThis) {
+                                CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(5.dp))
+                            } else {
+                                Icon(Icons.Default.Replay, contentDescription = null, tint = palette.rose, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                            }
+                            Text("Re-run (Commit Sama)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                        }
+                    }
+
+                    Button(
+                        onClick = onOpenRunLatest,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
+                        shape = RoundedCornerShape(tokens.smallCornerRadius),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp).testTag("detail_run_latest_btn")
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Run Commit Terbaru", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                 }
 

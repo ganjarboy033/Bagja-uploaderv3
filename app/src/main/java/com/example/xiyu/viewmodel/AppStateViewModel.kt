@@ -105,7 +105,9 @@ data class CiCdMonitorUiState(
     val activeArtifactId: Long? = null,
     val activeRawZipArtifactId: Long? = null,
     val extractedArtifactFiles: List<ExtractedArtifactFile> = emptyList(),
-    val extractedFromArtifactName: String? = null
+    val extractedFromArtifactName: String? = null,
+    val cancellingRunId: Long? = null,
+    val rerunningRunId: Long? = null
 )
 
 data class DashboardUiState(
@@ -1431,7 +1433,9 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun evaluateCiCdPolling(runs: List<WorkflowRun>) {
-        val hasActive = runs.any { it.status == "queued" || it.status == "in_progress" }
+        val hasActive = runs.any {
+            it.status == "queued" || it.status == "in_progress" || it.status == "waiting" || it.status == "pending"
+        }
         if (hasActive && cicdPollingJob == null) {
             _cicdState.update { it.copy(isAutoPolling = true) }
             cicdPollingJob = viewModelScope.launch {
@@ -1443,7 +1447,9 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     if (res.isSuccess) {
                         val updated = res.getOrThrow()
                         _cicdState.update { it.copy(runs = updated) }
-                        if (!updated.any { it.status == "queued" || it.status == "in_progress" }) break
+                        if (!updated.any {
+                                it.status == "queued" || it.status == "in_progress" || it.status == "waiting" || it.status == "pending"
+                            }) break
                     } else {
                         break
                     }
@@ -1455,6 +1461,107 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             cicdPollingJob?.cancel()
             cicdPollingJob = null
             _cicdState.update { it.copy(isAutoPolling = false) }
+        }
+    }
+
+    fun cancelCiCdRun(
+        runId: Long,
+        onError: (String) -> Unit = {},
+        onSuccess: () -> Unit = {}
+    ) {
+        val repo = _cicdState.value.selectedRepo ?: return
+        val owner = repo.fullName.substringBefore('/')
+        viewModelScope.launch {
+            _cicdState.update { it.copy(cancellingRunId = runId) }
+            repository.cancelWorkflowRun(owner, repo.name, runId).fold(
+                onSuccess = {
+                    _cicdState.update { st ->
+                        val updatedRuns = st.runs.map { r ->
+                            if (r.id == runId) r.copy(status = "completed", conclusion = "cancelled") else r
+                        }
+                        val updatedSelected = if (st.selectedRun?.id == runId) {
+                            st.selectedRun.copy(status = "completed", conclusion = "cancelled")
+                        } else st.selectedRun
+                        st.copy(
+                            runs = updatedRuns,
+                            selectedRun = updatedSelected,
+                            cancellingRunId = null
+                        )
+                    }
+                    onSuccess()
+                    delay(900)
+                    refreshCiCdRuns()
+                },
+                onFailure = { err ->
+                    _cicdState.update { it.copy(cancellingRunId = null) }
+                    onError(err.localizedMessage ?: "Gagal membatalkan workflow run #$runId")
+                }
+            )
+        }
+    }
+
+    fun rerunCiCdRun(
+        runId: Long,
+        onError: (String) -> Unit = {},
+        onSuccess: () -> Unit = {}
+    ) {
+        val repo = _cicdState.value.selectedRepo ?: return
+        val owner = repo.fullName.substringBefore('/')
+        viewModelScope.launch {
+            _cicdState.update { it.copy(rerunningRunId = runId) }
+            repository.rerunWorkflow(owner, repo.name, runId).fold(
+                onSuccess = {
+                    _cicdState.update { st ->
+                        val updatedRuns = st.runs.map { r ->
+                            if (r.id == runId) r.copy(status = "queued", conclusion = null) else r
+                        }
+                        val updatedSelected = if (st.selectedRun?.id == runId) {
+                            st.selectedRun.copy(status = "queued", conclusion = null)
+                        } else st.selectedRun
+                        st.copy(
+                            runs = updatedRuns,
+                            selectedRun = updatedSelected,
+                            rerunningRunId = null
+                        )
+                    }
+                    onSuccess()
+                    delay(1200)
+                    refreshCiCdRuns()
+                },
+                onFailure = { err ->
+                    _cicdState.update { it.copy(rerunningRunId = null) }
+                    onError(err.localizedMessage ?: "Gagal re-run workflow #$runId")
+                }
+            )
+        }
+    }
+
+    fun triggerWorkflowDispatchAndRefresh(
+        owner: String,
+        repoName: String,
+        workflowFileNameOrPath: String,
+        branch: String,
+        onError: (String) -> Unit = {},
+        onSuccess: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            repository.triggerWorkflowDispatch(
+                owner = owner,
+                repo = repoName,
+                workflowIdOrFileName = workflowFileNameOrPath,
+                ref = branch
+            ).fold(
+                onSuccess = {
+                    onSuccess()
+                    if (_cicdState.value.selectedRepo?.fullName == "$owner/$repoName") {
+                        delay(1200)
+                        refreshCiCdRuns()
+                    }
+                },
+                onFailure = { err ->
+                    onError(err.localizedMessage ?: "Gagal menjalankan workflow")
+                }
+            )
         }
     }
 

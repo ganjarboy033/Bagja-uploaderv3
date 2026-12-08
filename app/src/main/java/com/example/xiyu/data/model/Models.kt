@@ -127,6 +127,18 @@ data class WorkflowRun(
     @SerializedName("updated_at") val updatedAt: String? = null
 )
 
+data class RepoWorkflowsResponse(
+    @SerializedName("total_count") val totalCount: Int = 0,
+    val workflows: List<RepoWorkflowItem> = emptyList()
+)
+
+data class RepoWorkflowItem(
+    val id: Long,
+    val name: String,
+    val path: String,
+    val state: String? = null
+)
+
 data class WorkflowJobsResponse(
     @SerializedName("total_count") val totalCount: Int,
     val jobs: List<WorkflowJob>
