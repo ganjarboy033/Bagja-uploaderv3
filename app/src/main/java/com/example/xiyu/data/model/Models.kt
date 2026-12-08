@@ -379,7 +379,15 @@ data class ThemeSettingsEntity(
     val customPrimaryHex: String = "",
     val customSecondaryHex: String = "",
     val customAccentHex: String = "",
-    val customTextHex: String = ""
+    val customTextHex: String = "",
+    val nexoraEnabled: Boolean = true,
+    val nexoraThemeId: String = "LIQUID",
+    val nexoraDarkMode: String = "SYSTEM",
+    val nexoraMotionLevel: String = "PREMIUM",
+    val nexoraAnimatedBg: Boolean = true,
+    val nexoraCardAlpha: Float = 0.62f,
+    val nexoraGridColumns: Int = 3,
+    val nexoraNavLabels: Boolean = true
 )
 
 data class RepoWebhookEntity(

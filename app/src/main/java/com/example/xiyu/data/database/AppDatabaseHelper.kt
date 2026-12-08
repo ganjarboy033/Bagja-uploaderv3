@@ -82,7 +82,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
 
     companion object {
         const val DATABASE_NAME = "kruzenlab_backend.db"
-        const val DATABASE_VERSION = 7
+        const val DATABASE_VERSION = 8
 
         private const val TABLE_CONFIG = "app_config"
         private const val COL_ID = "id"
@@ -113,6 +113,15 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         private const val COL_HEX_SECONDARY = "custom_secondary_hex"
         private const val COL_HEX_ACCENT = "custom_accent_hex"
         private const val COL_HEX_TEXT = "custom_text_hex"
+        // v8 Nexora theme columns
+        private const val COL_NEXORA_ENABLED = "nexora_enabled"
+        private const val COL_NEXORA_THEME_ID = "nexora_theme_id"
+        private const val COL_NEXORA_DARK_MODE = "nexora_dark_mode"
+        private const val COL_NEXORA_MOTION = "nexora_motion_level"
+        private const val COL_NEXORA_ANIMATED_BG = "nexora_animated_bg"
+        private const val COL_NEXORA_CARD_ALPHA = "nexora_card_alpha"
+        private const val COL_NEXORA_GRID_COLS = "nexora_grid_columns"
+        private const val COL_NEXORA_NAV_LABELS = "nexora_nav_labels"
 
         private const val TABLE_ACCOUNTS = "saved_accounts"
         private const val COL_ACC_LOGIN = "login"
@@ -273,7 +282,15 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                 $COL_HEX_PRIMARY TEXT DEFAULT '',
                 $COL_HEX_SECONDARY TEXT DEFAULT '',
                 $COL_HEX_ACCENT TEXT DEFAULT '',
-                $COL_HEX_TEXT TEXT DEFAULT ''
+                $COL_HEX_TEXT TEXT DEFAULT '',
+                $COL_NEXORA_ENABLED INTEGER DEFAULT 1,
+                $COL_NEXORA_THEME_ID TEXT DEFAULT 'LIQUID',
+                $COL_NEXORA_DARK_MODE TEXT DEFAULT 'SYSTEM',
+                $COL_NEXORA_MOTION TEXT DEFAULT 'PREMIUM',
+                $COL_NEXORA_ANIMATED_BG INTEGER DEFAULT 1,
+                $COL_NEXORA_CARD_ALPHA REAL DEFAULT 0.62,
+                $COL_NEXORA_GRID_COLS INTEGER DEFAULT 3,
+                $COL_NEXORA_NAV_LABELS INTEGER DEFAULT 1
             )
             """.trimIndent()
         )
@@ -356,6 +373,14 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             put(COL_HEX_SECONDARY, "")
             put(COL_HEX_ACCENT, "")
             put(COL_HEX_TEXT, "")
+            put(COL_NEXORA_ENABLED, 1)
+            put(COL_NEXORA_THEME_ID, "LIQUID")
+            put(COL_NEXORA_DARK_MODE, "SYSTEM")
+            put(COL_NEXORA_MOTION, "PREMIUM")
+            put(COL_NEXORA_ANIMATED_BG, 1)
+            put(COL_NEXORA_CARD_ALPHA, 0.62f)
+            put(COL_NEXORA_GRID_COLS, 3)
+            put(COL_NEXORA_NAV_LABELS, 1)
         }
         db.insertWithOnConflict(TABLE_CONFIG, null, initialValues, SQLiteDatabase.CONFLICT_IGNORE)
     }
@@ -494,6 +519,16 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         if (oldVersion < 7) {
             createStagingFilesTable(db)
         }
+        if (oldVersion < 8) {
+            ensureTableColumn(db, TABLE_CONFIG, COL_NEXORA_ENABLED, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_NEXORA_THEME_ID, "TEXT DEFAULT 'LIQUID'")
+            ensureTableColumn(db, TABLE_CONFIG, COL_NEXORA_DARK_MODE, "TEXT DEFAULT 'SYSTEM'")
+            ensureTableColumn(db, TABLE_CONFIG, COL_NEXORA_MOTION, "TEXT DEFAULT 'PREMIUM'")
+            ensureTableColumn(db, TABLE_CONFIG, COL_NEXORA_ANIMATED_BG, "INTEGER DEFAULT 1")
+            ensureTableColumn(db, TABLE_CONFIG, COL_NEXORA_CARD_ALPHA, "REAL DEFAULT 0.62")
+            ensureTableColumn(db, TABLE_CONFIG, COL_NEXORA_GRID_COLS, "INTEGER DEFAULT 3")
+            ensureTableColumn(db, TABLE_CONFIG, COL_NEXORA_NAV_LABELS, "INTEGER DEFAULT 1")
+        }
     }
 
     private fun android.database.Cursor.getIntOrDefault(col: String, default: Int): Int {
@@ -553,7 +588,15 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                         customPrimaryHex = cursor.getStringOrDefault(COL_HEX_PRIMARY, ""),
                         customSecondaryHex = cursor.getStringOrDefault(COL_HEX_SECONDARY, ""),
                         customAccentHex = cursor.getStringOrDefault(COL_HEX_ACCENT, ""),
-                        customTextHex = cursor.getStringOrDefault(COL_HEX_TEXT, "")
+                        customTextHex = cursor.getStringOrDefault(COL_HEX_TEXT, ""),
+                        nexoraEnabled = cursor.getIntOrDefault(COL_NEXORA_ENABLED, 1) == 1,
+                        nexoraThemeId = cursor.getStringOrDefault(COL_NEXORA_THEME_ID, "LIQUID").ifBlank { "LIQUID" },
+                        nexoraDarkMode = cursor.getStringOrDefault(COL_NEXORA_DARK_MODE, "SYSTEM").ifBlank { "SYSTEM" },
+                        nexoraMotionLevel = cursor.getStringOrDefault(COL_NEXORA_MOTION, "PREMIUM").ifBlank { "PREMIUM" },
+                        nexoraAnimatedBg = cursor.getIntOrDefault(COL_NEXORA_ANIMATED_BG, 1) == 1,
+                        nexoraCardAlpha = cursor.getFloatOrDefault(COL_NEXORA_CARD_ALPHA, 0.62f).coerceIn(0.30f, 0.95f),
+                        nexoraGridColumns = cursor.getIntOrDefault(COL_NEXORA_GRID_COLS, 3).coerceIn(2, 5),
+                        nexoraNavLabels = cursor.getIntOrDefault(COL_NEXORA_NAV_LABELS, 1) == 1
                     )
                 )
                 _configState.value = entity
@@ -598,6 +641,14 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             put(COL_HEX_SECONDARY, normalized.themeSettings.customSecondaryHex.trim())
             put(COL_HEX_ACCENT, normalized.themeSettings.customAccentHex.trim())
             put(COL_HEX_TEXT, normalized.themeSettings.customTextHex.trim())
+            put(COL_NEXORA_ENABLED, if (normalized.themeSettings.nexoraEnabled) 1 else 0)
+            put(COL_NEXORA_THEME_ID, normalized.themeSettings.nexoraThemeId.ifBlank { "LIQUID" })
+            put(COL_NEXORA_DARK_MODE, normalized.themeSettings.nexoraDarkMode.ifBlank { "SYSTEM" })
+            put(COL_NEXORA_MOTION, normalized.themeSettings.nexoraMotionLevel.ifBlank { "PREMIUM" })
+            put(COL_NEXORA_ANIMATED_BG, if (normalized.themeSettings.nexoraAnimatedBg) 1 else 0)
+            put(COL_NEXORA_CARD_ALPHA, normalized.themeSettings.nexoraCardAlpha.coerceIn(0.30f, 0.95f))
+            put(COL_NEXORA_GRID_COLS, normalized.themeSettings.nexoraGridColumns.coerceIn(2, 5))
+            put(COL_NEXORA_NAV_LABELS, if (normalized.themeSettings.nexoraNavLabels) 1 else 0)
         }
         val rows = db.update(TABLE_CONFIG, values, "$COL_ID = 1", null)
         if (rows == 0) {

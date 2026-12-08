@@ -336,17 +336,23 @@ class StagingFilesActivity : ComponentActivity() {
                     val palette = LocalKruzenPalette.current
                     val tokens = LocalKruzenUiTokens.current
 
+                    val barContainer = if (tokens.isGlass) palette.cardBg.copy(alpha = 0.90f) else palette.dark
+                    val barContent = if (tokens.isGlass) palette.dark else palette.cream
+
                     Surface(
                         modifier = Modifier.fillMaxSize(),
-                        color = palette.cream
+                        color = if (tokens.isGlass) Color.Transparent else palette.cream
                     ) {
                         Box(modifier = Modifier.fillMaxSize()) {
+                            KruzenGlassBackdrop()
+
                             Scaffold(
-                                containerColor = palette.cream,
+                                containerColor = if (tokens.isGlass) Color.Transparent else palette.cream,
                                 topBar = {
                                     Surface(
-                                        color = palette.dark,
-                                        tonalElevation = 4.dp
+                                        color = barContainer,
+                                        border = if (tokens.isGlass) BorderStroke(1.dp, palette.border) else null,
+                                        tonalElevation = if (tokens.isGlass) 0.dp else 4.dp
                                     ) {
                                         Column(
                                             modifier = Modifier
@@ -364,7 +370,7 @@ class StagingFilesActivity : ComponentActivity() {
                                                     modifier = Modifier.weight(1f)
                                                 ) {
                                                     IconButton(onClick = { finish() }) {
-                                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Kembali", tint = palette.cream)
+                                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Kembali", tint = barContent)
                                                     }
                                                     Column {
                                                         Text(
@@ -378,7 +384,7 @@ class StagingFilesActivity : ComponentActivity() {
                                                             text = "SQLite Unrestricted Staging (${entries.size} file)",
                                                             fontSize = 15.sp,
                                                             fontWeight = FontWeight.Bold,
-                                                            color = palette.cream,
+                                                            color = barContent,
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis
                                                         )
@@ -395,13 +401,13 @@ class StagingFilesActivity : ComponentActivity() {
                                                             }
                                                         }
                                                     ) {
-                                                        Icon(Icons.Default.Archive, contentDescription = "Export All ZIP", tint = palette.cream)
+                                                        Icon(Icons.Default.Archive, contentDescription = "Export All ZIP", tint = barContent)
                                                     }
                                                     IconButton(onClick = { showNewFolderDialog = true }) {
-                                                        Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder", tint = palette.cream)
+                                                        Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder", tint = barContent)
                                                     }
                                                     IconButton(onClick = { showNewFileDialog = true }) {
-                                                        Icon(Icons.Default.NoteAdd, contentDescription = "New File", tint = palette.cream)
+                                                        Icon(Icons.Default.NoteAdd, contentDescription = "New File", tint = barContent)
                                                     }
                                                 }
                                             }
@@ -413,7 +419,7 @@ class StagingFilesActivity : ComponentActivity() {
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .horizontalScroll(rememberScrollState())
-                                                        .background(palette.cream.copy(alpha = 0.1f), RoundedCornerShape(8.dp))
+                                                        .background(barContent.copy(alpha = 0.08f), RoundedCornerShape(8.dp))
                                                         .padding(horizontal = 8.dp, vertical = 4.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -427,14 +433,14 @@ class StagingFilesActivity : ComponentActivity() {
                                                             "root",
                                                             fontSize = 11.sp,
                                                             fontWeight = FontWeight.Bold,
-                                                            color = if (currentPath.isBlank()) palette.accent else palette.cream
+                                                            color = if (currentPath.isBlank()) palette.accent else barContent
                                                         )
                                                     }
                                                     var accum = ""
                                                     pathSegments.forEach { seg ->
                                                         accum = if (accum.isBlank()) seg else "$accum/$seg"
                                                         val target = accum
-                                                        Text("/", fontSize = 11.sp, color = palette.cream.copy(alpha = 0.5f))
+                                                        Text("/", fontSize = 11.sp, color = barContent.copy(alpha = 0.5f))
                                                         TextButton(
                                                             onClick = { currentPath = target },
                                                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
@@ -444,7 +450,7 @@ class StagingFilesActivity : ComponentActivity() {
                                                                 seg,
                                                                 fontSize = 11.sp,
                                                                 fontWeight = if (currentPath == target) FontWeight.Bold else FontWeight.Normal,
-                                                                color = if (currentPath == target) palette.accent else palette.cream
+                                                                color = if (currentPath == target) palette.accent else barContent
                                                             )
                                                         }
                                                     }
@@ -455,8 +461,9 @@ class StagingFilesActivity : ComponentActivity() {
                                 },
                                 bottomBar = {
                                     Surface(
-                                        color = palette.dark,
-                                        tonalElevation = 8.dp,
+                                        color = barContainer,
+                                        border = if (tokens.isGlass) BorderStroke(1.dp, palette.border) else null,
+                                        tonalElevation = if (tokens.isGlass) 0.dp else 8.dp,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Row(
@@ -472,11 +479,11 @@ class StagingFilesActivity : ComponentActivity() {
                                                     text = "$chosenCount file terpilih (${ZipExtractor.formatSize(chosenBytes)})",
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = palette.cream
+                                                    color = barContent
                                                 )
                                                 ThinHighlightText(
                                                     text = "Total staged: ${entries.size} berkas (${ZipExtractor.formatSize(totalAllBytes)})",
-                                                    color = palette.cream.copy(alpha = 0.72f)
+                                                    color = barContent.copy(alpha = 0.72f)
                                                 )
                                             }
 
@@ -488,7 +495,7 @@ class StagingFilesActivity : ComponentActivity() {
                                                     toastController.showSuccess("Staging disinkronkan ke Uploader ($chosenCount file siap push)")
                                                     finish()
                                                 },
-                                                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.dark),
+                                                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White),
                                                 shape = RoundedCornerShape(16.dp),
                                                 modifier = Modifier.testTag("apply_and_return_btn")
                                             ) {
@@ -537,7 +544,7 @@ class StagingFilesActivity : ComponentActivity() {
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .padding(innerPadding)
-                                        .background(palette.cream)
+                                        .background(if (tokens.isGlass) Color.Transparent else palette.cream)
                                         .padding(horizontal = 14.dp, vertical = 8.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {

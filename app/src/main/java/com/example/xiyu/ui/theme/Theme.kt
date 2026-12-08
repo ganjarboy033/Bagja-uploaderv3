@@ -1,6 +1,8 @@
 package com.example.xiyu.ui.theme
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.os.Build
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -22,6 +24,7 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -32,6 +35,10 @@ import androidx.core.view.WindowCompat
 import com.example.xiyu.data.model.ThemeMode
 import com.example.xiyu.data.model.ThemeSettingsEntity
 import com.example.xiyu.data.model.UiDensity
+import com.example.xiyu.ui.components.nexora.MeshBackground
+import com.example.xiyu.ui.theme.nexora.NexoraTheme
+import com.example.xiyu.ui.theme.nexora.NexoraTokens
+import com.example.xiyu.ui.theme.nexora.Nx
 
 data class KruzenPalette(
     val cream: Color = BrandCream,
@@ -54,10 +61,11 @@ data class KruzenUiTokens(
     val themeMode: ThemeMode = ThemeMode.DEFAULT_BRAND,
     val cornerRadiusDp: Int = 16,
     val uiDensity: UiDensity = UiDensity.NYAMAN,
-    val isGlass: Boolean = false
+    val isGlass: Boolean = false,
+    val isNexoraActive: Boolean = false
 ) {
-    val cardCornerRadius: Dp get() = cornerRadiusDp.coerceIn(6, 28).dp
-    val smallCornerRadius: Dp get() = (cornerRadiusDp * 0.65f).toInt().coerceIn(6, 20).dp
+    val cardCornerRadius: Dp get() = cornerRadiusDp.coerceIn(6, 30).dp
+    val smallCornerRadius: Dp get() = (cornerRadiusDp * 0.65f).toInt().coerceIn(6, 22).dp
     val isCompact: Boolean get() = uiDensity == UiDensity.COMPACT
     val cardPadding: Dp get() = if (isCompact) 11.dp else 16.dp
     val itemSpacing: Dp get() = if (isCompact) 5.dp else 9.dp
@@ -235,12 +243,57 @@ fun buildKruzenPalette(
     )
 }
 
+fun buildNexoraBridgePalette(
+    nx: NexoraTokens,
+    settings: ThemeSettingsEntity
+): KruzenPalette {
+    val p = nx.palette
+    val base = KruzenPalette(
+        cream = p.bg,
+        cardBg = p.surface.copy(alpha = nx.cardAlpha),
+        dark = p.text,
+        darkVariant = p.variant,
+        rose = nx.accent,
+        softRose = p.variant,
+        palePink = p.variant.copy(alpha = if (nx.isDark) 0.78f else 0.88f),
+        textDark = p.text,
+        textMuted = p.muted,
+        accent = nx.accent,
+        border = if (nx.isDark) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.75f),
+        success = if (nx.isDark) Color(0xFF4ADE80) else Color(0xFF15803D),
+        error = if (nx.isDark) Color(0xFFF87171) else Color(0xFFDC2626),
+        isDark = nx.isDark
+    )
+
+    val primaryOverride = parseHexColorOrNull(settings.customPrimaryHex)
+    val secondaryOverride = parseHexColorOrNull(settings.customSecondaryHex)
+    val accentOverride = parseHexColorOrNull(settings.customAccentHex)
+    val textOverride = parseHexColorOrNull(settings.customTextHex)
+
+    return base.copy(
+        dark = primaryOverride ?: base.dark,
+        rose = secondaryOverride ?: base.rose,
+        accent = accentOverride ?: base.accent,
+        textDark = textOverride ?: base.textDark
+    )
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 @Composable
 fun KruzenGlassBackdrop(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalKruzenPalette.current
     val tokens = LocalKruzenUiTokens.current
+    if (tokens.isNexoraActive) {
+        MeshBackground(modifier = modifier)
+        return
+    }
     if (!tokens.isGlass) return
 
     val baseBrush = when (tokens.themeMode) {
@@ -375,87 +428,158 @@ fun XIYUUploaderTheme(
     themeSettings: ThemeSettingsEntity = ThemeSettingsEntity(),
     content: @Composable () -> Unit
 ) {
-    val palette = buildKruzenPalette(themeSettings, darkTheme)
-    val uiTokens = KruzenUiTokens(
-        themeMode = themeSettings.themeMode,
-        cornerRadiusDp = themeSettings.cornerRadiusDp.coerceIn(6, 28),
-        uiDensity = themeSettings.uiDensity,
-        isGlass = isGlassThemeMode(themeSettings.themeMode)
-    )
+    val nxSettings = themeSettings.toNexoraSettings()
 
-    val colorScheme = if (palette.isDark) {
-        darkColorScheme(
-            primary = palette.dark,
-            onPrimary = Color(0xFF111418),
-            primaryContainer = palette.palePink,
-            onPrimaryContainer = palette.textDark,
-            secondary = palette.rose,
-            onSecondary = Color(0xFF111418),
-            secondaryContainer = palette.softRose,
-            onSecondaryContainer = palette.textDark,
-            tertiary = palette.accent,
-            background = palette.cream,
-            onBackground = palette.textDark,
-            surface = palette.cardBg,
-            onSurface = palette.textDark,
-            surfaceVariant = palette.cream,
-            onSurfaceVariant = palette.textMuted,
-            outline = palette.border
-        )
-    } else {
-        lightColorScheme(
-            primary = palette.dark,
-            onPrimary = palette.cream,
-            primaryContainer = palette.palePink,
-            onPrimaryContainer = palette.dark,
-            secondary = palette.rose,
-            onSecondary = palette.cream,
-            secondaryContainer = palette.softRose,
-            onSecondaryContainer = palette.dark,
-            tertiary = palette.accent,
-            background = palette.cream,
-            onBackground = palette.textDark,
-            surface = palette.cardBg,
-            onSurface = palette.textDark,
-            surfaceVariant = palette.cream,
-            onSurfaceVariant = palette.textMuted,
-            outline = palette.border
-        )
-    }
-
-    val shapes = Shapes(
-        extraSmall = RoundedCornerShape((uiTokens.cornerRadiusDp * 0.4f).toInt().coerceIn(4, 12).dp),
-        small = RoundedCornerShape(uiTokens.smallCornerRadius),
-        medium = RoundedCornerShape(uiTokens.cardCornerRadius),
-        large = RoundedCornerShape((uiTokens.cornerRadiusDp + 4).coerceIn(10, 28).dp),
-        extraLarge = RoundedCornerShape((uiTokens.cornerRadiusDp + 8).coerceIn(14, 32).dp)
-    )
-
-    val view = LocalView.current
-    if (!view.isInEditMode) {
-        SideEffect {
-            val window = (view.context as Activity).window
-            window.statusBarColor = colorScheme.background.toArgb()
-            WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !palette.isDark
-        }
-    }
-
-    val currentDensity = LocalDensity.current
-    val customDensity = Density(
-        density = currentDensity.density,
-        fontScale = (currentDensity.fontScale * themeSettings.fontScale).coerceIn(0.75f, 1.8f)
-    )
-
-    CompositionLocalProvider(
-        LocalKruzenPalette provides palette,
-        LocalKruzenUiTokens provides uiTokens,
-        LocalDensity provides customDensity
+    NexoraTheme(
+        settings = nxSettings,
+        applySystemBars = false,
+        wrapSurface = false
     ) {
-        MaterialTheme(
-            colorScheme = colorScheme,
-            typography = scaledTypography(themeSettings.fontScale, palette.textDark, palette.textMuted),
-            shapes = shapes,
-            content = content
+        val nx = Nx.tokens
+        val useNexora = themeSettings.nexoraEnabled
+
+        val palette = if (useNexora) {
+            buildNexoraBridgePalette(nx, themeSettings)
+        } else {
+            buildKruzenPalette(themeSettings, darkTheme)
+        }
+
+        val resolvedCornerDp = if (useNexora) {
+            nx.pack.radiusDp
+        } else {
+            themeSettings.cornerRadiusDp.coerceIn(6, 30)
+        }
+
+        val uiTokens = KruzenUiTokens(
+            themeMode = themeSettings.themeMode,
+            cornerRadiusDp = resolvedCornerDp,
+            uiDensity = themeSettings.uiDensity,
+            isGlass = useNexora || isGlassThemeMode(themeSettings.themeMode),
+            isNexoraActive = useNexora
         )
+
+        val colorScheme = if (useNexora) {
+            val container = lerp(palette.accent, nx.palette.surface, if (palette.isDark) 0.78f else 0.86f)
+            val onPrimary = if (palette.isDark) Color(0xFF101018) else Color.White
+            if (palette.isDark) {
+                darkColorScheme(
+                    primary = palette.accent,
+                    onPrimary = onPrimary,
+                    primaryContainer = container,
+                    onPrimaryContainer = palette.textDark,
+                    secondary = palette.rose,
+                    onSecondary = onPrimary,
+                    secondaryContainer = palette.softRose,
+                    onSecondaryContainer = palette.textDark,
+                    tertiary = palette.accent,
+                    background = palette.cream,
+                    onBackground = palette.textDark,
+                    surface = nx.palette.surface,
+                    onSurface = palette.textDark,
+                    surfaceVariant = nx.palette.variant,
+                    onSurfaceVariant = palette.textMuted,
+                    outline = palette.textMuted.copy(alpha = 0.4f),
+                    outlineVariant = palette.accent.copy(alpha = 0.18f)
+                )
+            } else {
+                lightColorScheme(
+                    primary = palette.accent,
+                    onPrimary = onPrimary,
+                    primaryContainer = container,
+                    onPrimaryContainer = palette.textDark,
+                    secondary = palette.rose,
+                    onSecondary = onPrimary,
+                    secondaryContainer = palette.softRose,
+                    onSecondaryContainer = palette.textDark,
+                    tertiary = palette.accent,
+                    background = palette.cream,
+                    onBackground = palette.textDark,
+                    surface = nx.palette.surface,
+                    onSurface = palette.textDark,
+                    surfaceVariant = nx.palette.variant,
+                    onSurfaceVariant = palette.textMuted,
+                    outline = palette.textMuted.copy(alpha = 0.4f),
+                    outlineVariant = palette.accent.copy(alpha = 0.18f)
+                )
+            }
+        } else if (palette.isDark) {
+            darkColorScheme(
+                primary = palette.dark,
+                onPrimary = Color(0xFF111418),
+                primaryContainer = palette.palePink,
+                onPrimaryContainer = palette.textDark,
+                secondary = palette.rose,
+                onSecondary = Color(0xFF111418),
+                secondaryContainer = palette.softRose,
+                onSecondaryContainer = palette.textDark,
+                tertiary = palette.accent,
+                background = palette.cream,
+                onBackground = palette.textDark,
+                surface = palette.cardBg,
+                onSurface = palette.textDark,
+                surfaceVariant = palette.cream,
+                onSurfaceVariant = palette.textMuted,
+                outline = palette.border
+            )
+        } else {
+            lightColorScheme(
+                primary = palette.dark,
+                onPrimary = palette.cream,
+                primaryContainer = palette.palePink,
+                onPrimaryContainer = palette.dark,
+                secondary = palette.rose,
+                onSecondary = palette.cream,
+                secondaryContainer = palette.softRose,
+                onSecondaryContainer = palette.dark,
+                tertiary = palette.accent,
+                background = palette.cream,
+                onBackground = palette.textDark,
+                surface = palette.cardBg,
+                onSurface = palette.textDark,
+                surfaceVariant = palette.cream,
+                onSurfaceVariant = palette.textMuted,
+                outline = palette.border
+            )
+        }
+
+        val shapes = Shapes(
+            extraSmall = RoundedCornerShape((uiTokens.cornerRadiusDp * 0.4f).toInt().coerceIn(4, 12).dp),
+            small = RoundedCornerShape(uiTokens.smallCornerRadius),
+            medium = RoundedCornerShape(uiTokens.cardCornerRadius),
+            large = RoundedCornerShape((uiTokens.cornerRadiusDp + 4).coerceIn(10, 32).dp),
+            extraLarge = RoundedCornerShape((uiTokens.cornerRadiusDp + 8).coerceIn(14, 34).dp)
+        )
+
+        val view = LocalView.current
+        if (!view.isInEditMode) {
+            SideEffect {
+                view.context.findActivity()?.window?.let { window ->
+                    @Suppress("DEPRECATION")
+                    window.statusBarColor = if (useNexora) Color.Transparent.toArgb() else colorScheme.background.toArgb()
+                    val controller = WindowCompat.getInsetsController(window, view)
+                    controller.isAppearanceLightStatusBars = !palette.isDark
+                    controller.isAppearanceLightNavigationBars = !palette.isDark
+                }
+            }
+        }
+
+        val currentDensity = LocalDensity.current
+        val customDensity = Density(
+            density = currentDensity.density,
+            fontScale = (currentDensity.fontScale * themeSettings.fontScale).coerceIn(0.75f, 1.8f)
+        )
+
+        CompositionLocalProvider(
+            LocalKruzenPalette provides palette,
+            LocalKruzenUiTokens provides uiTokens,
+            LocalDensity provides customDensity
+        ) {
+            MaterialTheme(
+                colorScheme = colorScheme,
+                typography = scaledTypography(themeSettings.fontScale, palette.textDark, palette.textMuted),
+                shapes = shapes,
+                content = content
+            )
+        }
     }
 }

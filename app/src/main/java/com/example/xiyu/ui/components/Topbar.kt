@@ -32,6 +32,8 @@ import com.example.xiyu.data.model.UiDensity
 import com.example.xiyu.data.model.UserProfile
 import com.example.xiyu.ui.navigation.Screen
 import com.example.xiyu.ui.theme.*
+import com.example.xiyu.ui.theme.nexora.DarkMode
+import com.example.xiyu.ui.theme.nexora.ThemePacks
 
 @Composable
 fun Topbar(
@@ -285,6 +287,10 @@ fun Topbar(
         ThemeQuickSwitcherDialog(
             themeSettings = themeSettings,
             onUpdate = onUpdateThemeSettings,
+            onOpenStudioPreview = {
+                showThemePopup = false
+                onNavigate(Screen.Appearance)
+            },
             onOpenFullSettings = {
                 showThemePopup = false
                 onNavigate(Screen.DebugPanel)
@@ -298,6 +304,7 @@ fun Topbar(
 private fun ThemeQuickSwitcherDialog(
     themeSettings: ThemeSettingsEntity,
     onUpdate: (ThemeSettingsEntity) -> Unit,
+    onOpenStudioPreview: () -> Unit,
     onOpenFullSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -328,7 +335,7 @@ private fun ThemeQuickSwitcherDialog(
                         Icon(Icons.Default.Palette, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Pintasan Tema & Glass UI",
+                            text = "Pintasan Tema & Nexora Glass",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             color = palette.dark
@@ -339,8 +346,109 @@ private fun ThemeQuickSwitcherDialog(
                     }
                 }
 
-                // Theme modes including Light, Dark, AMOLED, and 3 Glass UI presets
-                Text("Mode Tema & Glass UI", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                // Nexora 8 Theme Packs
+                Text("Paket Tema Nexora (8 Tema)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ThemePacks.chunked(2).forEach { rowPacks ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            rowPacks.forEach { pack ->
+                                val selected = themeSettings.nexoraEnabled && themeSettings.nexoraThemeId == pack.id.name
+                                Surface(
+                                    onClick = {
+                                        onUpdate(
+                                            themeSettings.copy(
+                                                nexoraEnabled = true,
+                                                nexoraThemeId = pack.id.name
+                                            )
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                    color = if (selected) palette.dark else palette.palePink.copy(alpha = 0.7f),
+                                    border = BorderStroke(1.dp, if (selected) pack.accent else palette.border),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("quick_nexora_${pack.id.name.lowercase()}")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(9.dp)
+                                                .clip(CircleShape)
+                                                .background(pack.accent)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = pack.name,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) palette.cream else palette.dark,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Nexora DarkMode selector
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        DarkMode.SYSTEM to "Sistem",
+                        DarkMode.LIGHT to "Terang",
+                        DarkMode.DARK to "Gelap"
+                    ).forEach { (dm, label) ->
+                        val selected = themeSettings.nexoraEnabled && themeSettings.nexoraDarkMode == dm.name
+                        Surface(
+                            onClick = {
+                                onUpdate(
+                                    themeSettings.copy(
+                                        nexoraEnabled = true,
+                                        nexoraDarkMode = dm.name
+                                    )
+                                )
+                            },
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            color = if (selected) palette.accent else palette.palePink.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, palette.border),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 6.dp)) {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (selected) Color.White else palette.dark
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = onOpenStudioPreview,
+                    shape = RoundedCornerShape(tokens.smallCornerRadius),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("open_nexora_studio_btn")
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Studio & Demo Preview 8 Tema", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+
+                // Classic Kruzen Theme modes preserved
+                Text("Preset Klasik Kruzen", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
                 val themeModes = listOf(
                     ThemeMode.DEFAULT_BRAND to "Bawaan",
                     ThemeMode.LIGHT to "Light",
@@ -358,9 +466,9 @@ private fun ThemeQuickSwitcherDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             rowModes.forEach { (mode, label) ->
-                                val selected = themeSettings.themeMode == mode
+                                val selected = !themeSettings.nexoraEnabled && themeSettings.themeMode == mode
                                 Surface(
-                                    onClick = { onUpdate(themeSettings.copy(themeMode = mode)) },
+                                    onClick = { onUpdate(themeSettings.copy(nexoraEnabled = false, themeMode = mode)) },
                                     shape = RoundedCornerShape(tokens.smallCornerRadius),
                                     color = if (selected) palette.dark else palette.palePink.copy(alpha = 0.7f),
                                     border = BorderStroke(1.dp, if (selected) palette.accent else palette.border),

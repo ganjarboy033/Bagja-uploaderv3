@@ -14,8 +14,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.example.xiyu.ui.theme.BrandDark
-import com.example.xiyu.ui.theme.BrandRose
+import com.example.xiyu.ui.theme.LocalKruzenPalette
 
 @Composable
 fun RefreshIconButton(
@@ -23,9 +22,10 @@ fun RefreshIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     contentDescription: String = "Refresh",
-    tint: Color = BrandDark,
+    tint: Color = LocalKruzenPalette.current.dark,
     iconSize: Dp = 20.dp
 ) {
+    val palette = LocalKruzenPalette.current
     val infiniteTransition = rememberInfiniteTransition(label = "refresh_spin")
     val angle by infiniteTransition.animateFloat(
         initialValue = 0f,
@@ -44,7 +44,7 @@ fun RefreshIconButton(
         Icon(
             imageVector = Icons.Default.Refresh,
             contentDescription = contentDescription,
-            tint = if (isRefreshing) BrandRose else tint,
+            tint = if (isRefreshing) palette.rose else tint,
             modifier = Modifier
                 .size(iconSize)
                 .rotate(if (isRefreshing) angle else 0f)

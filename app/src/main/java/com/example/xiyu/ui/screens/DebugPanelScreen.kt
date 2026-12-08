@@ -43,6 +43,8 @@ import com.example.xiyu.data.repository.GitHubRepository
 import com.example.xiyu.ui.components.*
 import com.example.xiyu.ui.navigation.Screen
 import com.example.xiyu.ui.theme.*
+import com.example.xiyu.ui.theme.nexora.DarkMode
+import com.example.xiyu.ui.theme.nexora.ThemePacks
 import com.example.xiyu.util.HttpErrorAdvisor
 import com.example.xiyu.util.NetworkLogDescriber
 import com.example.xiyu.util.OAuthHelper
@@ -64,6 +66,7 @@ private fun routeToScreen(route: String?): Screen? = when (route) {
     Screen.WorkflowRelease.route -> Screen.WorkflowRelease
     Screen.CiCdMonitor.route -> Screen.CiCdMonitor
     Screen.Downloads.route -> Screen.Downloads
+    Screen.Appearance.route -> Screen.Appearance
     else -> null
 }
 
@@ -586,7 +589,81 @@ fun DebugPanelScreen(
                             }
                         }
 
-                        Text("Mode Tema & Glass UI", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                        Button(
+                            onClick = { onNavigate(Screen.Appearance) },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White),
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("debug_open_nexora_appearance_btn")
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Buka Studio Tema & Demo Preview (8 Tema Nexora)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        Text("Paket Tema Nexora (Liquid Glass · Mesh)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ThemePacks.forEach { pack ->
+                                val selected = curTheme.nexoraEnabled && curTheme.nexoraThemeId == pack.id.name
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        updateConfigImmediate {
+                                            it.copy(
+                                                themeSettings = it.themeSettings.copy(
+                                                    nexoraEnabled = true,
+                                                    nexoraThemeId = pack.id.name
+                                                )
+                                            )
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(10.dp)
+                                                .clip(CircleShape)
+                                                .background(pack.accent)
+                                        )
+                                    },
+                                    label = { Text(pack.name, fontSize = 11.sp, maxLines = 1, softWrap = false) },
+                                    shape = RoundedCornerShape(tokens.smallCornerRadius)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                DarkMode.SYSTEM to "Sistem",
+                                DarkMode.LIGHT to "Terang",
+                                DarkMode.DARK to "Gelap"
+                            ).forEach { (dm, label) ->
+                                FilterChip(
+                                    selected = curTheme.nexoraEnabled && curTheme.nexoraDarkMode == dm.name,
+                                    onClick = {
+                                        updateConfigImmediate {
+                                            it.copy(
+                                                themeSettings = it.themeSettings.copy(
+                                                    nexoraEnabled = true,
+                                                    nexoraDarkMode = dm.name
+                                                )
+                                            )
+                                        }
+                                    },
+                                    label = { Text(label, fontSize = 11.sp, maxLines = 1, softWrap = false) },
+                                    shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        Text("Mode Tema Klasik Kruzen", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
                         val modeOptions = listOf(
                             ThemeMode.DEFAULT_BRAND to "Bawaan",
                             ThemeMode.LIGHT to "Light",
@@ -603,10 +680,15 @@ fun DebugPanelScreen(
                         ) {
                             modeOptions.forEach { (mode, label) ->
                                 FilterChip(
-                                    selected = curTheme.themeMode == mode,
+                                    selected = !curTheme.nexoraEnabled && curTheme.themeMode == mode,
                                     onClick = {
                                         updateConfigImmediate {
-                                            it.copy(themeSettings = it.themeSettings.copy(themeMode = mode))
+                                            it.copy(
+                                                themeSettings = it.themeSettings.copy(
+                                                    nexoraEnabled = false,
+                                                    themeMode = mode
+                                                )
+                                            )
                                         }
                                     },
                                     label = { Text(label, fontSize = 11.sp, maxLines = 1, softWrap = false) },

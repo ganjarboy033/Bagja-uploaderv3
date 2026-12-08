@@ -10,4 +10,5 @@ sealed class Screen(val route: String) {
     data object Downloads : Screen("downloads")
     data object Login : Screen("login")
     data object DebugPanel : Screen("debug_panel")
+    data object Appearance : Screen("appearance")
 }

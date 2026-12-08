@@ -31,7 +31,10 @@ import com.example.xiyu.ui.screens.*
 import com.example.xiyu.ui.theme.KruzenGlassBackdrop
 import com.example.xiyu.ui.theme.LocalKruzenPalette
 import com.example.xiyu.ui.theme.LocalKruzenUiTokens
+import com.example.xiyu.ui.theme.SqliteNexoraThemeController
 import com.example.xiyu.ui.theme.XIYUUploaderTheme
+import com.example.xiyu.ui.theme.toNexoraSettings
+import com.example.xiyu.ui.theme.withNexoraSettings
 import com.example.xiyu.util.NotificationHelper
 import com.example.xiyu.util.OAuthHelper
 import com.example.xiyu.viewmodel.AppStateViewModel
@@ -86,6 +89,7 @@ class MainActivity : ComponentActivity() {
                             Screen.CiCdMonitor.route -> Screen.CiCdMonitor
                             Screen.Dashboard.route -> Screen.Dashboard
                             Screen.Login.route -> Screen.Login
+                            Screen.Appearance.route -> Screen.Appearance
                             else -> Screen.Home
                         }
                         pendingNavigateRoute.value = null
@@ -201,6 +205,42 @@ class MainActivity : ComponentActivity() {
                                         onNavigate = { currentScreen = it },
                                         modifier = Modifier.padding(innerPadding)
                                     )
+                                    Screen.Appearance -> {
+                                        val nxController = remember(appConfig.themeSettings) {
+                                            SqliteNexoraThemeController(
+                                                settings = appConfig.themeSettings.toNexoraSettings(),
+                                                onPersist = { updatedNx ->
+                                                    lifecycleScope.launch {
+                                                        val latest = repository.dbHelper.configState.value
+                                                        repository.dbHelper.saveConfig(
+                                                            latest.copy(
+                                                                themeSettings = latest.themeSettings.withNexoraSettings(
+                                                                    nx = updatedNx,
+                                                                    nexoraEnabled = true
+                                                                )
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        NexoraAppearanceScreen(
+                                            controller = nxController,
+                                            nexoraBridgeEnabled = appConfig.themeSettings.nexoraEnabled,
+                                            onToggleNexoraBridge = { enabled ->
+                                                lifecycleScope.launch {
+                                                    val latest = repository.dbHelper.configState.value
+                                                    repository.dbHelper.saveConfig(
+                                                        latest.copy(
+                                                            themeSettings = latest.themeSettings.copy(nexoraEnabled = enabled)
+                                                        )
+                                                    )
+                                                }
+                                            },
+                                            onBack = { currentScreen = Screen.DebugPanel },
+                                            modifier = Modifier.padding(innerPadding)
+                                        )
+                                    }
                                 }
                             }
                         }

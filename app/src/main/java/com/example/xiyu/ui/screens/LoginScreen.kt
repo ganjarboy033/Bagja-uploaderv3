@@ -84,13 +84,13 @@ fun LoginScreen(
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                     contentDescription = "Back",
-                    tint = BrandDark
+                    tint = palette.dark
                 )
             }
             Text(
                 text = "Kembali ke Beranda",
                 fontSize = 12.sp,
-                color = BrandTextMuted
+                color = palette.textMuted
             )
         }
 
@@ -115,13 +115,13 @@ fun LoginScreen(
                     modifier = Modifier
                         .size(56.dp)
                         .clip(RoundedCornerShape(16.dp))
-                        .background(BrandDark),
+                        .background(palette.dark),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "⚡",
                         fontSize = 26.sp,
-                        color = BrandCream
+                        color = palette.cream
                     )
                 }
 
@@ -131,7 +131,7 @@ fun LoginScreen(
                     text = "KRUZENLAB ACCOUNT MANAGER",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = BrandRose,
+                    color = palette.rose,
                     letterSpacing = 1.8.sp
                 )
 
@@ -143,7 +143,7 @@ fun LoginScreen(
                     fontWeight = FontWeight.Bold,
                     fontSize = 22.sp,
                     textAlign = TextAlign.Center,
-                    color = BrandDark
+                    color = palette.dark
                 )
 
                 Spacer(modifier = Modifier.height(4.dp))
@@ -159,7 +159,7 @@ fun LoginScreen(
                 if (currentUser != null) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = BrandPalePink,
+                        color = palette.palePink,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -170,13 +170,13 @@ fun LoginScreen(
                                 text = "Akun Aktif: @${currentUser.login}",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
-                                color = BrandDark
+                                color = palette.dark
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = { onNavigate(Screen.Dashboard) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = BrandDark),
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
                                     shape = RoundedCornerShape(20.dp),
                                     modifier = Modifier.testTag("open_dashboard_from_login")
                                 ) {
@@ -189,7 +189,7 @@ fun LoginScreen(
                                     },
                                     shape = RoundedCornerShape(20.dp)
                                 ) {
-                                    Text("Putuskan", fontSize = 11.sp, color = BrandRose)
+                                    Text("Putuskan", fontSize = 11.sp, color = palette.rose)
                                 }
                             }
                         }
@@ -202,7 +202,7 @@ fun LoginScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(BrandCream.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                            .background(palette.palePink.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
                             .padding(12.dp)
                     ) {
                         Row(
@@ -214,7 +214,7 @@ fun LoginScreen(
                                 text = "Akun Tersimpan (${savedAccounts.size})",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = BrandDark
+                                color = palette.dark
                             )
                             ThinHighlightText("1-Klik switch")
                         }
@@ -224,8 +224,8 @@ fun LoginScreen(
                             val isCurrent = acc.login == currentUser?.login
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
-                                color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f) else MaterialTheme.colorScheme.surface,
-                                border = androidx.compose.foundation.BorderStroke(0.5.dp, BrandBorder),
+                                color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f) else palette.cardBg,
+                                border = androidx.compose.foundation.BorderStroke(0.5.dp, palette.border),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 3.dp)
@@ -245,7 +245,7 @@ fun LoginScreen(
                                                 .clip(CircleShape)
                                         )
                                     } else {
-                                        Icon(Icons.Default.AccountCircle, null, modifier = Modifier.size(24.dp), tint = BrandRose)
+                                        Icon(Icons.Default.AccountCircle, null, modifier = Modifier.size(24.dp), tint = palette.rose)
                                     }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Column(modifier = Modifier.weight(1f)) {
@@ -292,8 +292,8 @@ fun LoginScreen(
                         }
                     },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = BrandDark,
-                        contentColor = BrandCream
+                        containerColor = palette.dark,
+                        contentColor = palette.cream
                     ),
                     shape = RoundedCornerShape(22.dp),
                     modifier = Modifier
@@ -305,7 +305,7 @@ fun LoginScreen(
                         imageVector = Icons.Default.Language,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
-                        tint = BrandAccent
+                        tint = palette.accent
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
@@ -330,8 +330,8 @@ fun LoginScreen(
                         toastController.showInfo("Membuka halaman token GitHub di Chrome...")
                     },
                     shape = RoundedCornerShape(22.dp),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, BrandBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(containerColor = BrandCardBg),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
+                    colors = ButtonDefaults.outlinedButtonColors(containerColor = palette.cardBg),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(40.dp)
@@ -341,12 +341,12 @@ fun LoginScreen(
                         imageVector = Icons.Default.VpnKey,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
-                        tint = BrandRose
+                        tint = palette.rose
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "Buat Token GitHub di Chrome (1-Klik)",
-                        color = BrandDark,
+                        color = palette.dark,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 11.sp
                     )
@@ -359,15 +359,15 @@ fun LoginScreen(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    HorizontalDivider(modifier = Modifier.weight(1f), color = BrandBorder)
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = palette.border)
                     Text(
                         text = "ATAU TEMPEL TOKEN (PAT)",
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = BrandTextMuted,
+                        color = palette.textMuted,
                         modifier = Modifier.padding(horizontal = 10.dp)
                     )
-                    HorizontalDivider(modifier = Modifier.weight(1f), color = BrandBorder)
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = palette.border)
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -445,8 +445,8 @@ fun LoginScreen(
                     },
                     enabled = !isLoading && tokenInput.isNotBlank(),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = BrandDark,
-                        contentColor = BrandCream
+                        containerColor = palette.dark,
+                        contentColor = palette.cream
                     ),
                     shape = RoundedCornerShape(18.dp),
                     modifier = Modifier
@@ -455,7 +455,7 @@ fun LoginScreen(
                         .testTag("connect_github_btn")
                 ) {
                     if (isLoading) {
-                        CircularProgressIndicator(color = BrandCream, modifier = Modifier.size(16.dp))
+                        CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(16.dp))
                     } else {
                         Text("Verifikasi & Simpan Akun", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
@@ -466,8 +466,8 @@ fun LoginScreen(
                 // Expandable OAuth & Session Config with Fallback & Thin Highlight
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = BrandCream.copy(alpha = 0.5f),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, BrandBorder),
+                    color = palette.palePink.copy(alpha = 0.55f),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
@@ -479,19 +479,19 @@ fun LoginScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Tune, contentDescription = null, tint = BrandRose, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Tune, contentDescription = null, tint = palette.rose, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = "OAuth & Session Settings (Fallback Bawaan)",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = BrandDark
+                                    color = palette.dark
                                 )
                             }
                             Icon(
                                 imageVector = if (isOAuthSettingsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                                 contentDescription = null,
-                                tint = BrandRose,
+                                tint = palette.rose,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -573,7 +573,7 @@ fun LoginScreen(
                                         toastController.showSuccess("Konfigurasi OAuth & Sesi tersimpan!")
                                     }
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = BrandDark),
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -593,8 +593,8 @@ fun LoginScreen(
                         onNavigate(Screen.Dashboard)
                     },
                     shape = RoundedCornerShape(18.dp),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, BrandBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(containerColor = BrandPalePink),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
+                    colors = ButtonDefaults.outlinedButtonColors(containerColor = palette.palePink),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(38.dp)
@@ -602,7 +602,7 @@ fun LoginScreen(
                 ) {
                     Text(
                         text = "⚡ Masuk Mode Demo Workspace (Tanpa Akun)",
-                        color = BrandDark,
+                        color = palette.dark,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 11.sp
                     )

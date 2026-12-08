@@ -43,12 +43,18 @@ object ConfigBackupManager {
             require(cleaned.startsWith("{")) { "Format file JSON backup tidak valid." }
             val parsed = gson.fromJson(cleaned, AppConfigBackupPayload::class.java)
                 ?: throw IllegalArgumentException("Gagal membaca isi konfigurasi JSON.")
+            val ts = parsed.themeSettings
             parsed.copy(
                 githubApiUrl = parsed.githubApiUrl.ifBlank { "https://api.github.com/" },
                 defaultBranch = parsed.defaultBranch.ifBlank { "main" },
-                themeSettings = parsed.themeSettings.copy(
-                    fontScale = parsed.themeSettings.fontScale.coerceIn(0.8f, 1.4f),
-                    cornerRadiusDp = parsed.themeSettings.cornerRadiusDp.coerceIn(6, 28)
+                themeSettings = ts.copy(
+                    fontScale = ts.fontScale.coerceIn(0.8f, 1.4f),
+                    cornerRadiusDp = ts.cornerRadiusDp.coerceIn(6, 30),
+                    nexoraThemeId = ts.nexoraThemeId.ifBlank { "LIQUID" },
+                    nexoraDarkMode = ts.nexoraDarkMode.ifBlank { "SYSTEM" },
+                    nexoraMotionLevel = ts.nexoraMotionLevel.ifBlank { "PREMIUM" },
+                    nexoraCardAlpha = if (ts.nexoraCardAlpha <= 0f) 0.62f else ts.nexoraCardAlpha.coerceIn(0.30f, 0.95f),
+                    nexoraGridColumns = if (ts.nexoraGridColumns <= 0) 3 else ts.nexoraGridColumns.coerceIn(2, 5)
                 )
             )
         }
