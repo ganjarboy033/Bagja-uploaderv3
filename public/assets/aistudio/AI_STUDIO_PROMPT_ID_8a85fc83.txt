@@ -1,0 +1,32 @@
+TUGAS: Modularisasikan sistem tema dari paket Nexora Theme Extraction Kit ke proyek Android yang sedang saya kerjakan.
+
+SUMBER KEBENARAN:
+- Baca seluruh file dalam folder src/ui/theme dan src/ui/components.
+- Gunakan README.md untuk memahami struktur dan batasan.
+- AppearanceScreen.kt dan SettingsStore.kt di folder reference hanya contoh integrasi dari aplikasi asal.
+- Jangan mengarang warna, token, nama tema, atau perilaku. Pertahankan nilai dan identitas visual sumber.
+
+TARGET:
+Buat modul tema yang reusable, terisolasi dari fitur bisnis aplikasi, dan mudah dipasang ke seluruh screen.
+
+PERSYARATAN:
+1. Pisahkan design tokens, theme provider, palette/theme packs, glass components, background, motion utilities, dan navigation primitives secara jelas.
+2. Hilangkan ketergantungan langsung ke SettingsStore aplikasi asal. Buat interface/config state netral (misalnya ThemeSettings) dan adapter tipis ke DataStore milik proyek target.
+3. Pertahankan delapan tema asli: Liquid Glass, Google Foto, Material 3, Aurora, Sakura, Midnight OLED, Forest, Sunset, termasuk seluruh nilai warna, radius, light/dark palette, accent, dan tagline.
+4. Pertahankan mode System/Light/Dark, motion Premium/Calm/Off, animated background, card alpha, grid columns, dan nav labels bila fitur tersebut tersedia di proyek target.
+5. Pertahankan visual liquid-glass (translucent surface + sheen + edge + shadow), mesh gradient, rounded capsule, floating nav, press feedback, stagger animation, dan transisi warna.
+6. Jangan mengganti glass palsu/translucent menjadi blur mahal tanpa alasan; sumber asli memang menggunakan transparansi dan highlight agar ringan.
+7. Integrasikan ke seluruh layar tanpa mengubah alur bisnis, database, API, autentikasi, upload/download, atau fitur lain.
+8. Hindari duplikasi token dan hard-coded warna di screen. Semua screen harus membaca token dari satu Theme provider.
+9. Jaga kompatibilitas dengan versi Kotlin/Compose yang sudah ada. Periksa dependency sebelum mengubah Gradle.
+10. Buat preview/demo screen untuk menguji semua tema dan light/dark mode, serta uji kompilasi.
+
+CARA KERJA:
+- Audit dulu struktur proyek dan versi dependency.
+- Buat rencana file yang akan ditambah/diubah.
+- Implementasikan bertahap, jangan menimpa file yang tidak terkait.
+- Sesuaikan package/import dengan proyek target.
+- Setelah implementasi, jalankan build dan perbaiki error nyata sampai berhasil.
+- Laporkan file yang berubah, arsitektur modul, dependency yang ditambahkan, dan hasil build.
+
+PENTING: Jangan menghapus fitur yang sudah ada. Jangan melakukan redesign di luar sistem tema. Jika ada konflik antara proyek target dan source kit, pertahankan perilaku proyek target dan adaptasikan integrasi tanpa mengubah DNA visual tema.
