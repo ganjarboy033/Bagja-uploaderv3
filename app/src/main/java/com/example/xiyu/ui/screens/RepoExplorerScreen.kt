@@ -68,6 +68,7 @@ fun RepoExplorerScreen(
     val configState by repository.dbHelper.configState.collectAsState()
     val repoWebhooks by repository.dbHelper.repoWebhooks.collectAsState()
     val explorerState by appViewModel.explorerState.collectAsState()
+    val isRefreshingRepos by appViewModel.isRefreshingRepos.collectAsState()
     val repos = explorerState.repos
     val selectedRepo = explorerState.selectedRepo
     val selectedBranch = explorerState.selectedBranch
@@ -419,6 +420,19 @@ fun RepoExplorerScreen(
                             fileSearchQuery = ""
                             appViewModel.selectExplorerRepo(repo)
                         },
+                        onRefresh = {
+                            appViewModel.rescanAllRepositoriesWithSummary { summary, err ->
+                                if (err == null) {
+                                    toastController.showSuccess(
+                                        summary?.buildToastMessage("Daftar repositori diperbarui")
+                                            ?: "Daftar repositori diperbarui"
+                                    )
+                                } else {
+                                    toastController.showError(err)
+                                }
+                            }
+                        },
+                        isRefreshing = isRefreshingRepos || isScanningRepos,
                         modifier = Modifier.weight(1f),
                         testTagName = "explorer_repo_searchable_dropdown"
                     )
@@ -427,15 +441,21 @@ fun RepoExplorerScreen(
                         onClick = {
                             isScanningRepos = true
                             toastController.showProgress("Memindai ulang repositori...", 15)
-                            appViewModel.rescanAllRepositories(
+                            appViewModel.rescanAllRepositoriesWithSummary(
                                 onProgress = { s, p -> toastController.showProgress(s, p) }
-                            ) { err ->
+                            ) { summary, err ->
                                 isScanningRepos = false
-                                if (err == null) toastController.showSuccess("Daftar repo berhasil dipindai ulang!")
-                                else toastController.showError(err)
+                                if (err == null) {
+                                    toastController.showSuccess(
+                                        summary?.buildToastMessage("Daftar repo berhasil dipindai ulang")
+                                            ?: "Daftar repo berhasil dipindai ulang!"
+                                    )
+                                } else {
+                                    toastController.showError(err)
+                                }
                             }
                         },
-                        enabled = !isScanningRepos,
+                        enabled = !isScanningRepos && !isRefreshingRepos,
                         shape = RoundedCornerShape(tokens.smallCornerRadius),
                         modifier = Modifier
                             .size(44.dp)
@@ -444,7 +464,7 @@ fun RepoExplorerScreen(
                         Icon(
                             Icons.Default.ManageSearch,
                             contentDescription = "Scan Ulang Repo",
-                            tint = if (isScanningRepos) palette.textMuted else palette.rose
+                            tint = if (isScanningRepos || isRefreshingRepos) palette.textMuted else palette.rose
                         )
                     }
                 }

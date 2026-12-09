@@ -38,9 +38,12 @@ fun DuplicateRepoDialog(
     val tokens = LocalKruzenUiTokens.current
     val toastController = LocalToastController.current
     val scope = rememberCoroutineScope()
+    val dashState by appViewModel.dashboardState.collectAsState()
+    val isRefreshingRepos by appViewModel.isRefreshingRepos.collectAsState()
+    val liveOwnRepos = dashState.repos.ifEmpty { ownRepos }
 
     var sourceMode by remember { mutableStateOf("OWN") } // "OWN" or "PUBLIC"
-    var selectedOwnRepo by remember { mutableStateOf(initialSourceRepo ?: ownRepos.firstOrNull()) }
+    var selectedOwnRepo by remember { mutableStateOf(initialSourceRepo ?: liveOwnRepos.firstOrNull()) }
     var publicSourceInput by remember {
         mutableStateOf(initialSourceRepo?.fullName ?: "")
     }
@@ -121,7 +124,7 @@ fun DuplicateRepoDialog(
                 if (sourceMode == "OWN") {
                     SearchableDropdownField(
                         title = "Pilih Repo Sumber",
-                        items = ownRepos,
+                        items = liveOwnRepos,
                         selectedItem = selectedOwnRepo,
                         selectedDisplayText = selectedOwnRepo?.fullName ?: "Pilih repositori...",
                         itemLabel = { it.fullName },
@@ -132,6 +135,19 @@ fun DuplicateRepoDialog(
                             selectedOwnRepo = repo
                             autoSuggestCopyName(repo.name, "-copy")
                         },
+                        onRefresh = {
+                            appViewModel.rescanAllRepositoriesWithSummary { summary, err ->
+                                if (err == null) {
+                                    toastController.showSuccess(
+                                        summary?.buildToastMessage("Daftar repositori diperbarui")
+                                            ?: "Daftar repositori diperbarui"
+                                    )
+                                } else {
+                                    toastController.showError(err)
+                                }
+                            }
+                        },
+                        isRefreshing = isRefreshingRepos,
                         modifier = Modifier.fillMaxWidth(),
                         testTagName = "duplicate_source_own_dropdown"
                     )

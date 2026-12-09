@@ -1,10 +1,12 @@
 package com.example.xiyu
 
+import android.content.ClipData
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -1259,11 +1261,28 @@ class StagingFilesActivity : ComponentActivity() {
                                                         File(context.cacheDir, entry.path.substringAfterLast('/')).apply { writeBytes(bytes) }
                                                     }
                                                     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
-                                                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                                                        setDataAndType(uri, context.contentResolver.getType(uri) ?: "*/*")
-                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    val isApk = f.name.endsWith(".apk", ignoreCase = true)
+                                                    if (isApk && !context.packageManager.canRequestPackageInstalls()) {
+                                                        toastController.showInfo("Aktifkan izin 'Instal aplikasi tidak dikenal' terlebih dahulu.")
+                                                        context.startActivity(
+                                                            Intent(
+                                                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                                                Uri.parse("package:${context.packageName}")
+                                                            )
+                                                        )
+                                                    } else {
+                                                        val resolvedMime = if (isApk) {
+                                                            "application/vnd.android.package-archive"
+                                                        } else {
+                                                            context.contentResolver.getType(uri) ?: "*/*"
+                                                        }
+                                                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                            setDataAndType(uri, resolvedMime)
+                                                            clipData = ClipData.newRawUri(f.name, uri)
+                                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                        }
+                                                        context.startActivity(intent)
                                                     }
-                                                    context.startActivity(intent)
                                                 } catch (e: Exception) {
                                                     toastController.showError("Gagal membuka dengan aplikasi luar: ${e.localizedMessage}")
                                                 }

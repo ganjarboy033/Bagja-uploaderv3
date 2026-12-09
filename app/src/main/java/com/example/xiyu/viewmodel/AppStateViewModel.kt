@@ -139,6 +139,22 @@ data class DashboardUiState(
     val hasInitialized: Boolean = false
 )
 
+data class RepoSyncSummary(
+    val totalCount: Int = 0,
+    val newRepoNames: List<String> = emptyList(),
+    val previousCount: Int = 0
+) {
+    fun buildToastMessage(defaultPrefix: String = "Daftar repositori diperbarui"): String {
+        return if (newRepoNames.isNotEmpty()) {
+            val preview = newRepoNames.take(3).joinToString(", ")
+            val extra = if (newRepoNames.size > 3) " +${newRepoNames.size - 3} lainnya" else ""
+            "✨ ${newRepoNames.size} repo baru terdeteksi: $preview$extra"
+        } else {
+            "$defaultPrefix ($totalCount repo, belum ada repo baru)"
+        }
+    }
+}
+
 class AppStateViewModel(application: Application) : AndroidViewModel(application) {
 
     val repository = GitHubRepository(application.applicationContext)
@@ -158,6 +174,9 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
     private val _cicdState = MutableStateFlow(CiCdMonitorUiState())
     val cicdState: StateFlow<CiCdMonitorUiState> = _cicdState.asStateFlow()
+
+    private val _isRefreshingRepos = MutableStateFlow(false)
+    val isRefreshingRepos: StateFlow<Boolean> = _isRefreshingRepos.asStateFlow()
 
     val downloads: StateFlow<List<DownloadRecord>> = repository.dbHelper.downloads
     val repoUpstreams: StateFlow<List<RepoUpstreamEntity>> = repository.dbHelper.repoUpstreams
@@ -245,19 +264,50 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun collectKnownRepoFullNames(): Set<String> {
+        val known = LinkedHashSet<String>()
+        _dashboardState.value.repos.forEach { known.add(it.fullName) }
+        _explorerState.value.repos.forEach { known.add(it.fullName) }
+        _uploaderState.value.existingRepos.forEach { known.add(it.fullName) }
+        _workflowsState.value.repos.forEach { known.add(it.fullName) }
+        _cicdState.value.repos.forEach { known.add(it.fullName) }
+        return known
+    }
+
     fun rescanAllRepositories(
         onProgress: (String, Int) -> Unit = { _, _ -> },
         onDone: (String?) -> Unit = {}
     ) {
+        rescanAllRepositoriesWithSummary(onProgress = onProgress) { _, err ->
+            onDone(err)
+        }
+    }
+
+    fun rescanAllRepositoriesWithSummary(
+        onProgress: (String, Int) -> Unit = { _, _ -> },
+        onDone: (RepoSyncSummary?, String?) -> Unit = { _, _ -> }
+    ) {
         viewModelScope.launch {
+            val previousFullNames = collectKnownRepoFullNames()
             val initMsg = "Memindai ulang repositori GitHub..."
+            _isRefreshingRepos.value = true
             _dashboardState.update {
                 it.copy(isLoading = true, operationProgress = OperationProgressState(true, initMsg, 20))
             }
             onProgress(initMsg, 20)
             repository.getRepositories().fold(
                 onSuccess = { list ->
-                    val syncMsg = "Menyinkronkan daftar ke seluruh tab..."
+                    val newRepos = if (previousFullNames.isNotEmpty()) {
+                        list.filter { it.fullName !in previousFullNames }.map { it.fullName }
+                    } else {
+                        emptyList()
+                    }
+                    val summary = RepoSyncSummary(
+                        totalCount = list.size,
+                        newRepoNames = newRepos,
+                        previousCount = previousFullNames.size
+                    )
+                    val syncMsg = "Menyinkronkan ${list.size} repositori ke seluruh tab..."
                     _dashboardState.update {
                         it.copy(
                             repos = list,
@@ -302,13 +352,15 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     _dashboardState.update {
                         it.copy(isLoading = false, operationProgress = OperationProgressState())
                     }
-                    onDone(null)
+                    _isRefreshingRepos.value = false
+                    onDone(summary, null)
                 },
                 onFailure = { err ->
                     _dashboardState.update {
                         it.copy(isLoading = false, operationProgress = OperationProgressState())
                     }
-                    onDone(err.localizedMessage ?: "Gagal memindai ulang repositori")
+                    _isRefreshingRepos.value = false
+                    onDone(null, err.localizedMessage ?: "Gagal memindai ulang repositori")
                 }
             )
         }
@@ -1836,6 +1888,121 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             )
         }
         refreshCiCdRuns()
+    }
+
+    fun refreshCiCdAll(
+        onProgress: (String, Int) -> Unit = { _, _ -> },
+        onDone: (RepoSyncSummary?, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val previousFullNames = collectKnownRepoFullNames()
+            _isRefreshingRepos.value = true
+            _cicdState.update {
+                it.copy(
+                    isLoadingRuns = true,
+                    operationProgress = OperationProgressState(true, "Menyegarkan daftar repositori...", 18)
+                )
+            }
+            onProgress("Menyegarkan daftar repositori...", 18)
+
+            repository.getRepositories().fold(
+                onSuccess = { list ->
+                    val newRepos = if (previousFullNames.isNotEmpty()) {
+                        list.filter { it.fullName !in previousFullNames }.map { it.fullName }
+                    } else {
+                        emptyList()
+                    }
+                    val summary = RepoSyncSummary(
+                        totalCount = list.size,
+                        newRepoNames = newRepos,
+                        previousCount = previousFullNames.size
+                    )
+
+                    val prevSelected = _cicdState.value.selectedRepo
+                    val target = prevSelected?.let { sel -> list.find { it.fullName == sel.fullName } } ?: list.firstOrNull()
+
+                    // Sync repositories across all tabs simultaneously
+                    _dashboardState.update {
+                        it.copy(repos = list, hasInitialized = true)
+                    }
+                    _explorerState.update { st ->
+                        val kept = st.selectedRepo?.let { sel -> list.find { it.fullName == sel.fullName } } ?: list.firstOrNull()
+                        st.copy(
+                            repos = list,
+                            selectedRepo = kept,
+                            selectedBranch = kept?.defaultBranch ?: st.selectedBranch,
+                            hasLoadedRepos = true
+                        )
+                    }
+                    _uploaderState.update { st ->
+                        val kept = st.selectedExistingRepo?.let { sel -> list.find { it.fullName == sel.fullName } } ?: list.firstOrNull()
+                        val updatedParts = st.splitParts.map { part ->
+                            val keptPartRepo = part.selectedExistingRepo?.let { s -> list.find { it.fullName == s.fullName } } ?: kept
+                            part.copy(selectedExistingRepo = keptPartRepo)
+                        }
+                        st.copy(existingRepos = list, selectedExistingRepo = kept, splitParts = updatedParts)
+                    }
+                    _workflowsState.update { st ->
+                        val kept = st.selectedRepo?.let { sel -> list.find { it.fullName == sel.fullName } } ?: list.firstOrNull()
+                        st.copy(
+                            repos = list,
+                            selectedRepo = kept,
+                            selectedBranch = kept?.defaultBranch ?: st.selectedBranch,
+                            hasInitialized = true
+                        )
+                    }
+                    _cicdState.update {
+                        it.copy(
+                            repos = list,
+                            selectedRepo = target,
+                            hasInitialized = true,
+                            operationProgress = OperationProgressState(true, "Memuat riwayat GitHub Actions...", 62, target?.fullName ?: "")
+                        )
+                    }
+                    onProgress("Memuat riwayat GitHub Actions...", 62)
+
+                    if (target != null) {
+                        val owner = target.fullName.substringBefore('/')
+                        repository.getWorkflowRuns(owner, target.name).fold(
+                            onSuccess = { runs ->
+                                _cicdState.update {
+                                    it.copy(
+                                        runs = runs,
+                                        isLoadingRuns = false,
+                                        operationProgress = OperationProgressState()
+                                    )
+                                }
+                                evaluateCiCdPolling(runs)
+                                _isRefreshingRepos.value = false
+                                onProgress("Selesai!", 100)
+                                onDone(summary, null)
+                            },
+                            onFailure = { err ->
+                                _cicdState.update {
+                                    it.copy(isLoadingRuns = false, operationProgress = OperationProgressState())
+                                }
+                                _isRefreshingRepos.value = false
+                                onDone(summary, err.localizedMessage ?: "Gagal memuat riwayat CI/CD")
+                            }
+                        )
+                    } else {
+                        _cicdState.update {
+                            it.copy(runs = emptyList(), isLoadingRuns = false, operationProgress = OperationProgressState())
+                        }
+                        _isRefreshingRepos.value = false
+                        onProgress("Selesai!", 100)
+                        onDone(summary, null)
+                    }
+                },
+                onFailure = { err ->
+                    _cicdState.update {
+                        it.copy(isLoadingRuns = false, operationProgress = OperationProgressState())
+                    }
+                    _isRefreshingRepos.value = false
+                    onDone(null, err.localizedMessage ?: "Gagal menyegarkan repositori CI/CD")
+                }
+            )
+        }
     }
 
     fun refreshCiCdRuns(onError: (String) -> Unit = {}, onSuccess: () -> Unit = {}) {

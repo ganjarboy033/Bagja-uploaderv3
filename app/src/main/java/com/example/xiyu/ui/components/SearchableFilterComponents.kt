@@ -39,7 +39,9 @@ fun <T> SearchableDropdownDialog(
     onSelect: (T) -> Unit,
     onDismiss: () -> Unit,
     searchPlaceholder: String = "🔍 Cari...",
-    emptyText: String = "Tidak ada hasil yang cocok."
+    emptyText: String = "Tidak ada hasil yang cocok.",
+    onRefresh: (() -> Unit)? = null,
+    isRefreshing: Boolean = false
 ) {
     if (!expanded) return
 
@@ -86,11 +88,26 @@ fun <T> SearchableDropdownDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.size(28.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Icon(Icons.Default.Close, contentDescription = "Tutup", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                        if (onRefresh != null) {
+                            RefreshIconButton(
+                                isRefreshing = isRefreshing,
+                                onClick = onRefresh,
+                                contentDescription = "Refresh Daftar Repositori",
+                                tint = palette.rose,
+                                iconSize = 18.dp,
+                                modifier = Modifier.testTag("searchable_dropdown_refresh_btn")
+                            )
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Tutup", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                        }
                     }
                 }
 
@@ -112,6 +129,16 @@ fun <T> SearchableDropdownDialog(
                         .fillMaxWidth()
                         .testTag("searchable_dropdown_input")
                 )
+
+                if (isRefreshing) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp),
+                        color = palette.rose,
+                        trackColor = palette.palePink
+                    )
+                }
 
                 if (filteredItems.isEmpty()) {
                     Box(
@@ -197,7 +224,9 @@ fun <T> SearchableDropdownField(
     leadingIcon: ImageVector? = null,
     containerColor: Color? = null,
     searchPlaceholder: String = "🔍 Cari...",
-    testTagName: String? = null
+    testTagName: String? = null,
+    onRefresh: (() -> Unit)? = null,
+    isRefreshing: Boolean = false
 ) {
     val palette = LocalKruzenPalette.current
     val tokens = LocalKruzenUiTokens.current
@@ -245,7 +274,9 @@ fun <T> SearchableDropdownField(
         itemBadge = itemBadge,
         onSelect = onSelect,
         onDismiss = { expanded = false },
-        searchPlaceholder = searchPlaceholder
+        searchPlaceholder = searchPlaceholder,
+        onRefresh = onRefresh,
+        isRefreshing = isRefreshing
     )
 }
 

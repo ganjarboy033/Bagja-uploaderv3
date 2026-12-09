@@ -72,6 +72,7 @@ fun CiCdMonitorScreen(
     val tokens = LocalKruzenUiTokens.current
     val toastController = LocalToastController.current
     val state by appViewModel.cicdState.collectAsState()
+    val isRefreshingRepos by appViewModel.isRefreshingRepos.collectAsState()
 
     var selectedWorkflowFilter by remember { mutableStateOf("ALL") }
     var runSearchQuery by remember { mutableStateOf("") }
@@ -172,35 +173,49 @@ fun CiCdMonitorScreen(
                         onClick = {
                             isScanningRepos = true
                             toastController.showProgress("Memindai ulang repositori...", 15)
-                            appViewModel.rescanAllRepositories(
+                            appViewModel.rescanAllRepositoriesWithSummary(
                                 onProgress = { s, p -> toastController.showProgress(s, p) }
-                            ) { err ->
+                            ) { summary, err ->
                                 isScanningRepos = false
                                 if (err == null) {
-                                    toastController.showSuccess("Daftar repositori dipindai ulang!")
+                                    toastController.showSuccess(
+                                        summary?.buildToastMessage("Daftar repositori dipindai ulang")
+                                            ?: "Daftar repositori dipindai ulang!"
+                                    )
                                 } else {
                                     toastController.showError(err)
                                 }
                             }
                         },
-                        enabled = !isScanningRepos,
+                        enabled = !isScanningRepos && !isRefreshingRepos,
                         modifier = Modifier.testTag("cicd_rescan_repos_btn")
                     ) {
                         Icon(
-                            imageVector = if (isScanningRepos) Icons.Default.HourglassBottom else Icons.Default.ManageSearch,
+                            imageVector = if (isScanningRepos || isRefreshingRepos) Icons.Default.HourglassBottom else Icons.Default.ManageSearch,
                             contentDescription = "Scan Ulang Repo",
                             tint = palette.rose
                         )
                     }
 
                     RefreshIconButton(
-                        isRefreshing = state.isLoadingRuns,
-                        contentDescription = "Refresh Runs CI/CD",
+                        isRefreshing = state.isLoadingRuns || isRefreshingRepos,
+                        contentDescription = "Refresh Repo & Runs CI/CD",
                         onClick = {
-                            appViewModel.refreshCiCdRuns(
-                                onError = { toastController.showError(it) },
-                                onSuccess = { toastController.showSuccess("Riwayat CI/CD diperbarui") }
-                            )
+                            toastController.showProgress("Menyegarkan repositori & runs CI/CD...", 15)
+                            appViewModel.refreshCiCdAll(
+                                onProgress = { s, p -> toastController.showProgress(s, p) }
+                            ) { summary, err ->
+                                if (err == null) {
+                                    val msg = if (summary != null && summary.newRepoNames.isNotEmpty()) {
+                                        "${summary.buildToastMessage()} · Riwayat CI/CD diperbarui"
+                                    } else {
+                                        "Daftar repo (${summary?.totalCount ?: state.repos.size}) & riwayat CI/CD diperbarui"
+                                    }
+                                    toastController.showSuccess(msg)
+                                } else {
+                                    toastController.showError(err)
+                                }
+                            }
                         },
                         modifier = Modifier.testTag("refresh_cicd_runs_btn")
                     )
@@ -235,6 +250,19 @@ fun CiCdMonitorScreen(
                         runSearchQuery = ""
                         appViewModel.selectCiCdRepo(repo)
                     },
+                    onRefresh = {
+                        appViewModel.refreshCiCdAll { summary, err ->
+                            if (err == null) {
+                                toastController.showSuccess(
+                                    summary?.buildToastMessage("Daftar repositori CI/CD diperbarui")
+                                        ?: "Daftar repositori diperbarui"
+                                )
+                            } else {
+                                toastController.showError(err)
+                            }
+                        }
+                    },
+                    isRefreshing = isRefreshingRepos,
                     modifier = Modifier.fillMaxWidth(),
                     testTagName = "cicd_repo_searchable_dropdown"
                 )

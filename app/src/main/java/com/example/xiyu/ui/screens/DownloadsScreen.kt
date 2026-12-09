@@ -1,7 +1,14 @@
 package com.example.xiyu.ui.screens
 
+import android.app.Activity
+import android.content.ClipData
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -62,6 +69,93 @@ fun DownloadsScreen(
     var busyExtractId by remember { mutableStateOf<Long?>(null) }
     var busyPublicSaveId by remember { mutableStateOf<Long?>(null) }
     var downloadProgress by remember { mutableStateOf(OperationProgressState()) }
+    var pendingInstallRecord by remember { mutableStateOf<DownloadRecord?>(null) }
+
+    fun launchApkInstaller(record: DownloadRecord) {
+        scope.launch {
+            try {
+                val f = File(record.localPath)
+                if (!f.exists() || f.length() <= 0L) {
+                    toastController.showError("Berkas APK tidak ditemukan atau kosong (${record.fileName})")
+                    return@launch
+                }
+
+                val isValidApk = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val pm = context.packageManager
+                        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            pm.getPackageArchiveInfo(f.absolutePath, PackageManager.PackageInfoFlags.of(0L))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            pm.getPackageArchiveInfo(f.absolutePath, 0)
+                        }
+                        pkgInfo != null
+                    }.getOrDefault(false)
+                }
+
+                if (!isValidApk) {
+                    toastController.showError("Berkas APK rusak atau bukan paket Android yang valid (${record.fileName})")
+                    return@launch
+                }
+
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    f
+                )
+                val activity = context.findHostActivity()
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    clipData = ClipData.newRawUri(f.name, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (activity == null) {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                }
+                (activity ?: context).startActivity(installIntent)
+            } catch (e: Exception) {
+                toastController.showError("Gagal membuka installer APK: ${e.localizedMessage ?: "Tidak ada aplikasi installer"}")
+            }
+        }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val pending = pendingInstallRecord
+        pendingInstallRecord = null
+        if (pending != null) {
+            if (context.packageManager.canRequestPackageInstalls()) {
+                launchApkInstaller(pending)
+            } else {
+                toastController.showInfo("Izin 'Instal aplikasi tidak dikenal' belum diaktifkan.")
+            }
+        }
+    }
+
+    fun requestOrLaunchApkInstall(record: DownloadRecord) {
+        val f = File(record.localPath)
+        if (!f.exists() || f.length() <= 0L) {
+            toastController.showError("Berkas APK tidak ditemukan atau kosong")
+            return
+        }
+        if (!context.packageManager.canRequestPackageInstalls()) {
+            pendingInstallRecord = record
+            toastController.showInfo("Aktifkan izin 'Instal aplikasi tidak dikenal' lalu kembali untuk melanjutkan instalasi.")
+            runCatching {
+                val settingsIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}")
+                )
+                unknownSourcesLauncher.launch(settingsIntent)
+            }.onFailure { err ->
+                pendingInstallRecord = null
+                toastController.showError("Tidak dapat membuka pengaturan izin instalasi: ${err.localizedMessage}")
+            }
+            return
+        }
+        launchApkInstaller(record)
+    }
 
     val exportDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
@@ -283,27 +377,7 @@ fun DownloadsScreen(
                             ) {
                                 if (configState.enableAutoInstallApk && item.fileType == "apk") {
                                     Button(
-                                        onClick = {
-                                            try {
-                                                val f = File(item.localPath)
-                                                if (!f.exists()) {
-                                                    toastController.showError("Berkas APK tidak ditemukan")
-                                                    return@Button
-                                                }
-                                                val uri = FileProvider.getUriForFile(
-                                                    context,
-                                                    "${context.packageName}.fileprovider",
-                                                    f
-                                                )
-                                                val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                                                    setDataAndType(uri, "application/vnd.android.package-archive")
-                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                }
-                                                context.startActivity(installIntent)
-                                            } catch (e: Exception) {
-                                                toastController.showError("Gagal membuka installer APK: ${e.localizedMessage}")
-                                            }
-                                        },
+                                        onClick = { requestOrLaunchApkInstall(item) },
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = Color(0xFF15803D),
                                             contentColor = Color.White
@@ -598,4 +672,10 @@ fun DownloadsScreen(
             onDismiss = { recordToDelete = null }
         )
     }
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
 }

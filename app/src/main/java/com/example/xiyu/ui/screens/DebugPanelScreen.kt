@@ -118,6 +118,7 @@ fun DebugPanelScreen(
 
     // Vercel webhook manager states
     var availableRepos by remember { mutableStateOf<List<GitHubRepo>>(emptyList()) }
+    var isRefreshingWebhookRepos by remember { mutableStateOf(false) }
     var webhookRepoInput by remember { mutableStateOf("") }
     var webhookUrlInput by remember { mutableStateOf("") }
     var deployingWebhookRepo by remember { mutableStateOf<String?>(null) }
@@ -866,6 +867,33 @@ fun DebugPanelScreen(
                                         val existing = repoWebhooks.find { it.repoFullName == repo.fullName }
                                         if (existing != null) webhookUrlInput = existing.vercelHookUrl
                                     },
+                                    onRefresh = {
+                                        scope.launch {
+                                            isRefreshingWebhookRepos = true
+                                            val oldSet = availableRepos.map { it.fullName }.toSet()
+                                            repository.getRepositories().fold(
+                                                onSuccess = { list ->
+                                                    availableRepos = list
+                                                    val newOnes = if (oldSet.isNotEmpty()) {
+                                                        list.filter { it.fullName !in oldSet }.map { it.fullName }
+                                                    } else emptyList()
+                                                    val msg = if (newOnes.isNotEmpty()) {
+                                                        val preview = newOnes.take(3).joinToString(", ")
+                                                        val extra = if (newOnes.size > 3) " +${newOnes.size - 3} lainnya" else ""
+                                                        "✨ ${newOnes.size} repo baru terdeteksi: $preview$extra"
+                                                    } else {
+                                                        "Daftar repositori diperbarui (${list.size} repo, belum ada repo baru)"
+                                                    }
+                                                    toastController.showSuccess(msg)
+                                                },
+                                                onFailure = { err ->
+                                                    toastController.showError(err.localizedMessage ?: "Gagal memuat repositori")
+                                                }
+                                            )
+                                            isRefreshingWebhookRepos = false
+                                        }
+                                    },
+                                    isRefreshing = isRefreshingWebhookRepos,
                                     modifier = Modifier.fillMaxWidth(),
                                     testTagName = "vercel_repo_searchable_dropdown"
                                 )

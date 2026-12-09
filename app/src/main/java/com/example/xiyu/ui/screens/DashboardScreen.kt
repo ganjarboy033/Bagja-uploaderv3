@@ -61,10 +61,16 @@ fun DashboardScreen(
     var repoPrivacyFilter by remember { mutableStateOf("ALL") }
 
     fun manualRefreshRepos() {
-        appViewModel.refreshDashboard(
-            onError = { msg -> toastController.showError("Gagal memuat repositori: $msg") },
-            onSuccess = { toastController.showSuccess("Dashboard diperbarui!") }
-        )
+        appViewModel.rescanAllRepositoriesWithSummary { summary, err ->
+            if (err == null) {
+                toastController.showSuccess(
+                    summary?.buildToastMessage("Dashboard diperbarui")
+                        ?: "Dashboard diperbarui!"
+                )
+            } else {
+                toastController.showError("Gagal memuat repositori: $err")
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -375,11 +381,17 @@ fun DashboardScreen(
                 IconButton(
                     onClick = {
                         toastController.showProgress("Memindai ulang repositori...", 15)
-                        appViewModel.rescanAllRepositories(
+                        appViewModel.rescanAllRepositoriesWithSummary(
                             onProgress = { s, p -> toastController.showProgress(s, p) }
-                        ) { err ->
-                            if (err == null) toastController.showSuccess("Scan ulang semua tab selesai!")
-                            else toastController.showError(err)
+                        ) { summary, err ->
+                            if (err == null) {
+                                toastController.showSuccess(
+                                    summary?.buildToastMessage("Scan ulang semua tab selesai")
+                                        ?: "Scan ulang semua tab selesai!"
+                                )
+                            } else {
+                                toastController.showError(err)
+                            }
                         }
                     },
                     modifier = Modifier

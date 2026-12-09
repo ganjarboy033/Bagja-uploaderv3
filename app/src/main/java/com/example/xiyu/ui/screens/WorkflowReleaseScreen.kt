@@ -66,6 +66,7 @@ fun WorkflowReleaseScreen(
 
     val state by appViewModel.workflowsState.collectAsState()
     val downloads by appViewModel.downloads.collectAsState()
+    val isRefreshingRepos by appViewModel.isRefreshingRepos.collectAsState()
 
     val repos = state.repos
     val selectedRepo = state.selectedRepo
@@ -264,25 +265,28 @@ fun WorkflowReleaseScreen(
                             onClick = {
                                 isScanningRepos = true
                                 toastController.showProgress("Memindai ulang repositori...", 15)
-                                appViewModel.rescanAllRepositories(
+                                appViewModel.rescanAllRepositoriesWithSummary(
                                     onProgress = { s, p -> toastController.showProgress(s, p) }
-                                ) { err ->
+                                ) { summary, err ->
                                     isScanningRepos = false
                                     if (err == null) {
                                         appViewModel.refreshActiveWorkflowTab()
-                                        toastController.showSuccess("Daftar repositori berhasil dipindai ulang!")
+                                        toastController.showSuccess(
+                                            summary?.buildToastMessage("Daftar repositori berhasil dipindai ulang")
+                                                ?: "Daftar repositori berhasil dipindai ulang!"
+                                        )
                                     } else {
                                         toastController.showError(err)
                                     }
                                 }
                             },
-                            enabled = !isScanningRepos,
+                            enabled = !isScanningRepos && !isRefreshingRepos,
                             modifier = Modifier
                                 .size(48.dp)
                                 .testTag("workflows_rescan_repos_btn")
                         ) {
                             Icon(
-                                imageVector = if (isScanningRepos) Icons.Default.HourglassBottom else Icons.Default.Sync,
+                                imageVector = if (isScanningRepos || isRefreshingRepos) Icons.Default.HourglassBottom else Icons.Default.Sync,
                                 contentDescription = "Scan Ulang Repo",
                                 tint = palette.rose
                             )
@@ -318,6 +322,20 @@ fun WorkflowReleaseScreen(
                     onSelect = { repo ->
                         appViewModel.selectWorkflowRepo(repo)
                     },
+                    onRefresh = {
+                        appViewModel.rescanAllRepositoriesWithSummary { summary, err ->
+                            if (err == null) {
+                                appViewModel.refreshActiveWorkflowTab()
+                                toastController.showSuccess(
+                                    summary?.buildToastMessage("Daftar repositori diperbarui")
+                                        ?: "Daftar repositori diperbarui"
+                                )
+                            } else {
+                                toastController.showError(err)
+                            }
+                        }
+                    },
+                    isRefreshing = isRefreshingRepos || isScanningRepos,
                     modifier = Modifier.fillMaxWidth(),
                     testTagName = "workflows_repo_searchable_dropdown"
                 )

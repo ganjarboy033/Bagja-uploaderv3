@@ -91,7 +91,7 @@ fun UploadScreen(
         runCatching { SourceMode.valueOf(state.sourceModeName) }.getOrDefault(SourceMode.ARCHIVE)
     }
 
-    var isRefreshingRepos by remember { mutableStateOf(false) }
+    val isRefreshingReposGlobal by appViewModel.isRefreshingRepos.collectAsState()
     var isScanningRepos by remember { mutableStateOf(false) }
     var isExtracting by remember { mutableStateOf(false) }
     var intakeProgressText by remember { mutableStateOf("") }
@@ -1174,21 +1174,27 @@ fun UploadScreen(
                             onClick = {
                                 isScanningRepos = true
                                 toastController.showProgress("Memindai ulang repositori...", 15)
-                                appViewModel.rescanAllRepositories(
+                                appViewModel.rescanAllRepositoriesWithSummary(
                                     onProgress = { s, p -> toastController.showProgress(s, p) }
-                                ) { err ->
+                                ) { summary, err ->
                                     isScanningRepos = false
-                                    if (err == null) toastController.showSuccess("Daftar repositori dipindai ulang!")
-                                    else toastController.showError(err)
+                                    if (err == null) {
+                                        toastController.showSuccess(
+                                            summary?.buildToastMessage("Daftar repositori dipindai ulang")
+                                                ?: "Daftar repositori dipindai ulang!"
+                                        )
+                                    } else {
+                                        toastController.showError(err)
+                                    }
                                 }
                             },
-                            enabled = !isScanningRepos,
+                            enabled = !isScanningRepos && !isRefreshingReposGlobal,
                             modifier = Modifier
                                 .size(48.dp)
                                 .testTag("uploader_rescan_repos_btn")
                         ) {
                             Icon(
-                                imageVector = if (isScanningRepos) Icons.Default.HourglassBottom else Icons.Default.Sync,
+                                imageVector = if (isScanningRepos || isRefreshingReposGlobal) Icons.Default.HourglassBottom else Icons.Default.Sync,
                                 contentDescription = "Scan Ulang Repo",
                                 tint = palette.rose
                             )
@@ -1339,17 +1345,36 @@ fun UploadScreen(
                                             it.copy(selectedExistingRepo = repo, branchName = repo.defaultBranch)
                                         }
                                     },
+                                    onRefresh = {
+                                        appViewModel.rescanAllRepositoriesWithSummary { summary, err ->
+                                            if (err == null) {
+                                                toastController.showSuccess(
+                                                    summary?.buildToastMessage("Daftar repositori diperbarui")
+                                                        ?: "Daftar repositori diperbarui"
+                                                )
+                                            } else {
+                                                toastController.showError(err)
+                                            }
+                                        }
+                                    },
+                                    isRefreshing = isRefreshingReposGlobal,
                                     modifier = Modifier.weight(1f),
                                     testTagName = "select_existing_repo_dropdown"
                                 )
                                 RefreshIconButton(
-                                    isRefreshing = isRefreshingRepos,
+                                    isRefreshing = isRefreshingReposGlobal,
                                     contentDescription = "Refresh Daftar Repositori",
                                     onClick = {
-                                        isRefreshingRepos = true
-                                        appViewModel.refreshUploaderRepos()
-                                        isRefreshingRepos = false
-                                        toastController.showSuccess("Daftar repositori diperbarui")
+                                        appViewModel.rescanAllRepositoriesWithSummary { summary, err ->
+                                            if (err == null) {
+                                                toastController.showSuccess(
+                                                    summary?.buildToastMessage("Daftar repositori diperbarui")
+                                                        ?: "Daftar repositori diperbarui"
+                                                )
+                                            } else {
+                                                toastController.showError(err)
+                                            }
+                                        }
                                     }
                                 )
                             }
@@ -1496,6 +1521,19 @@ fun UploadScreen(
                                     totalBytes = filesInPart.sumOf { it.size },
                                     existingRepos = state.existingRepos,
                                     canRemove = part.partIndex >= 2,
+                                    isRefreshingRepos = isRefreshingReposGlobal,
+                                    onRefreshRepos = {
+                                        appViewModel.rescanAllRepositoriesWithSummary { summary, err ->
+                                            if (err == null) {
+                                                toastController.showSuccess(
+                                                    summary?.buildToastMessage("Daftar repositori diperbarui")
+                                                        ?: "Daftar repositori diperbarui"
+                                                )
+                                            } else {
+                                                toastController.showError(err)
+                                            }
+                                        }
+                                    },
                                     onUpdate = { transform -> appViewModel.updateSplitPart(part.partIndex, transform) },
                                     onRemove = { appViewModel.removeSplitPart(part.partIndex) }
                                 )
@@ -1702,6 +1740,8 @@ private fun SplitBatchPartCard(
     totalBytes: Long,
     existingRepos: List<com.example.xiyu.data.model.GitHubRepo>,
     canRemove: Boolean,
+    isRefreshingRepos: Boolean = false,
+    onRefreshRepos: (() -> Unit)? = null,
     onUpdate: ((SplitBatchPart) -> SplitBatchPart) -> Unit,
     onRemove: () -> Unit
 ) {
@@ -1792,6 +1832,8 @@ private fun SplitBatchPartCard(
                     onSelect = { repo ->
                         onUpdate { it.copy(selectedExistingRepo = repo, branchName = repo.defaultBranch) }
                     },
+                    onRefresh = onRefreshRepos,
+                    isRefreshing = isRefreshingRepos,
                     modifier = Modifier.fillMaxWidth(),
                     testTagName = "split_part_repo_dropdown_${part.partIndex}"
                 )
