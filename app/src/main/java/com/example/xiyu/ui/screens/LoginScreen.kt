@@ -286,7 +286,7 @@ fun LoginScreen(
                         val activeClientId = OAuthHelper.getClientId(context)
                         val launched = OAuthHelper.launchChromeOAuth(context, activeClientId)
                         if (launched) {
-                            toastController.showInfo("Membuka otorisasi GitHub di Chrome...", isLoading = true)
+                            toastController.showProgress("Membuka otorisasi GitHub di Chrome...", 30)
                         } else {
                             toastController.showError("Gagal membuka Chrome.")
                         }
@@ -427,7 +427,7 @@ fun LoginScreen(
                             return@Button
                         }
                         isLoading = true
-                        toastController.showInfo("Memverifikasi token...", isLoading = true)
+                        toastController.showProgress("Memverifikasi token GitHub...", 45)
                         scope.launch {
                             repository.loginWithToken(tokenInput).fold(
                                 onSuccess = { profile ->
@@ -455,7 +455,7 @@ fun LoginScreen(
                         .testTag("connect_github_btn")
                 ) {
                     if (isLoading) {
-                        CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(16.dp))
+                        Text("Memverifikasi Token (45%)...", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     } else {
                         Text("Verifikasi & Simpan Akun", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
@@ -625,7 +625,7 @@ fun LoginScreen(
             confirmText = "Beralih",
             onConfirm = {
                 scope.launch {
-                    toastController.showInfo("Beralih ke @${target.login}...", isLoading = true)
+                    toastController.showProgress("Beralih ke @${target.login}...", 50)
                     repository.switchAccount(target).fold(
                         onSuccess = {
                             toastController.showSuccess("Beralih ke @${it.login}")

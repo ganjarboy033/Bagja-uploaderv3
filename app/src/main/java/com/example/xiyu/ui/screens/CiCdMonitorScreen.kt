@@ -171,7 +171,10 @@ fun CiCdMonitorScreen(
                     IconButton(
                         onClick = {
                             isScanningRepos = true
-                            appViewModel.rescanAllRepositories { err ->
+                            toastController.showProgress("Memindai ulang repositori...", 15)
+                            appViewModel.rescanAllRepositories(
+                                onProgress = { s, p -> toastController.showProgress(s, p) }
+                            ) { err ->
                                 isScanningRepos = false
                                 if (err == null) {
                                     toastController.showSuccess("Daftar repositori dipindai ulang!")
@@ -183,11 +186,11 @@ fun CiCdMonitorScreen(
                         enabled = !isScanningRepos,
                         modifier = Modifier.testTag("cicd_rescan_repos_btn")
                     ) {
-                        if (isScanningRepos) {
-                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Default.ManageSearch, contentDescription = "Scan Ulang Repo", tint = palette.rose)
-                        }
+                        Icon(
+                            imageVector = if (isScanningRepos) Icons.Default.HourglassBottom else Icons.Default.ManageSearch,
+                            contentDescription = "Scan Ulang Repo",
+                            tint = palette.rose
+                        )
                     }
 
                     RefreshIconButton(
@@ -202,6 +205,15 @@ fun CiCdMonitorScreen(
                         modifier = Modifier.testTag("refresh_cicd_runs_btn")
                     )
                 }
+            }
+        }
+
+        if (state.operationProgress.isActive) {
+            item(key = "cicd_operation_progress") {
+                OperationProgressCard(
+                    progress = state.operationProgress,
+                    testTagName = "cicd_operation_progress_card"
+                )
             }
         }
 
@@ -346,8 +358,12 @@ fun CiCdMonitorScreen(
 
         if (state.isLoadingRuns && state.runs.isEmpty()) {
             item(key = "cicd_loading") {
-                Box(modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = palette.rose)
+                Box(modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
+                    InlineLinearProgressBar(
+                        stageLabel = state.operationProgress.stageLabel.ifBlank { "Memuat riwayat GitHub Actions..." },
+                        percent = state.operationProgress.percent.takeIf { it > 0 } ?: 35,
+                        detailText = state.operationProgress.detailText
+                    )
                 }
             }
         } else if (filteredRuns.isEmpty()) {
@@ -484,6 +500,8 @@ private fun InteractiveWorkflowGeneratorDialog(
 
     var isCommitting by remember { mutableStateOf(false) }
     var isCommittingAndRunning by remember { mutableStateOf(false) }
+    var commitStage by remember { mutableStateOf("") }
+    var commitPercent by remember { mutableIntStateOf(0) }
     var pendingConfirmAction by remember { mutableStateOf<String?>(null) } // "COMMIT_ONLY" or "COMMIT_AND_RUN"
 
     val localYamlPickerLauncher = rememberLauncherForActivityResult(
@@ -646,7 +664,7 @@ private fun InteractiveWorkflowGeneratorDialog(
                             .testTag("workflow_load_from_repo_btn")
                     ) {
                         if (isLoadingFromRepo) {
-                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Text("Memuat (50%)...", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.rose, maxLines = 1, softWrap = false)
                         } else {
                             Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(14.dp), tint = palette.dark)
                             Spacer(modifier = Modifier.width(5.dp))
@@ -906,6 +924,14 @@ private fun InteractiveWorkflowGeneratorDialog(
                     }
                 }
 
+                if (isCommitting || isCommittingAndRunning) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    InlineLinearProgressBar(
+                        stageLabel = commitStage.ifBlank { "Menyimpan workflow..." },
+                        percent = commitPercent
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(8.dp))
 
                 // Primary Actions Row: Commit ke Repo & Commit & Langsung Run
@@ -924,7 +950,7 @@ private fun InteractiveWorkflowGeneratorDialog(
                             .testTag("workflow_commit_only_btn")
                     ) {
                         if (isCommitting) {
-                            CircularProgressIndicator(color = palette.dark, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("Commit $commitPercent%", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.dark, maxLines = 1, softWrap = false)
                         } else {
                             Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(15.dp), tint = palette.dark)
                             Spacer(modifier = Modifier.width(5.dp))
@@ -944,7 +970,7 @@ private fun InteractiveWorkflowGeneratorDialog(
                             .testTag("workflow_commit_and_run_btn")
                     ) {
                         if (isCommittingAndRunning) {
-                            CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("Run $commitPercent%", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                         } else {
                             Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
@@ -1040,6 +1066,8 @@ private fun InteractiveWorkflowGeneratorDialog(
                 pendingConfirmAction = null
                 scope.launch {
                     if (isRunMode) isCommittingAndRunning = true else isCommitting = true
+                    commitPercent = 15
+                    commitStage = "Menyiapkan YAML $normalizedPath..."
                     var finalYaml = yamlText
                     var injectedDispatch = false
                     if (isRunMode) {
@@ -1052,15 +1080,19 @@ private fun InteractiveWorkflowGeneratorDialog(
                         }
                     }
 
-                    toastController.showInfo(
-                        if (isRunMode) "Menyimpan $normalizedPath & memicu run..." else "Menyimpan $normalizedPath...",
-                        isLoading = true
-                    )
+                    val step1Msg = if (isRunMode) "Menyimpan $normalizedPath & menyiapkan dispatch..." else "Menyimpan $normalizedPath..."
+                    commitStage = step1Msg
+                    commitPercent = 35
+                    toastController.showProgress(step1Msg, 35, cleanBranch)
 
                     val existingSha = appViewModel.repository
                         .getSingleFileContent(owner, repo.name, normalizedPath, cleanBranch)
                         .getOrNull()?.sha
                     val encoded = Base64.encodeToString(finalYaml.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+
+                    commitPercent = 65
+                    commitStage = "Melakukan commit ke $cleanBranch..."
+                    toastController.showProgress(commitStage, 65, normalizedPath)
 
                     appViewModel.repository.createOrUpdateFile(
                         owner = owner,
@@ -1077,11 +1109,15 @@ private fun InteractiveWorkflowGeneratorDialog(
                     ).fold(
                         onSuccess = {
                             if (!isRunMode) {
+                                commitPercent = 100
                                 isCommitting = false
                                 onDismiss()
                                 toastController.showSuccess("Workflow $normalizedPath berhasil di-commit!")
                                 appViewModel.refreshCiCdRuns()
                             } else {
+                                commitPercent = 85
+                                commitStage = "Memicu workflow_dispatch..."
+                                toastController.showProgress(commitStage, 85, cleanBranch)
                                 val fileId = normalizedPath.substringAfterLast('/')
                                 appViewModel.repository.triggerWorkflowDispatch(
                                     owner = owner,
@@ -1090,6 +1126,7 @@ private fun InteractiveWorkflowGeneratorDialog(
                                     ref = cleanBranch
                                 ).fold(
                                     onSuccess = {
+                                        commitPercent = 100
                                         isCommittingAndRunning = false
                                         onDismiss()
                                         val note = if (injectedDispatch) " (workflow_dispatch disisipkan otomatis)" else ""
@@ -1263,7 +1300,10 @@ private fun RepoWorkflowExplorerDialog(
 
                 if (isLoading) {
                     Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = palette.rose)
+                        InlineLinearProgressBar(
+                            stageLabel = "Memuat direktori /${currentPath}...",
+                            percent = 45
+                        )
                     }
                 } else if (errorText != null && filteredItems.isEmpty()) {
                     Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -1505,7 +1545,7 @@ private fun CiCdRunCard(
                                 .testTag("cancel_run_btn_${run.id}")
                         ) {
                             if (isCancelling) {
-                                CircularProgressIndicator(color = MaterialTheme.colorScheme.error, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                Icon(Icons.Default.HourglassBottom, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(13.dp))
                                 Spacer(modifier = Modifier.width(5.dp))
                                 Text("Membatalkan...", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
                             } else {
@@ -1527,7 +1567,7 @@ private fun CiCdRunCard(
                                 .testTag("rerun_run_btn_${run.id}")
                         ) {
                             if (isRerunning) {
-                                CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                Icon(Icons.Default.HourglassBottom, contentDescription = null, tint = palette.rose, modifier = Modifier.size(13.dp))
                                 Spacer(modifier = Modifier.width(5.dp))
                                 Text("Memicu...", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.dark)
                             } else {
@@ -1595,6 +1635,7 @@ private fun QuickReleaseFromRunDialog(
     var isPrerelease by remember { mutableStateOf(false) }
     var isPublishing by remember { mutableStateOf(false) }
     var progressLabel by remember { mutableStateOf("") }
+    var progressPercent by remember { mutableIntStateOf(0) }
 
     AlertDialog(
         onDismissRequest = { if (!isPublishing) onDismiss() },
@@ -1655,20 +1696,10 @@ private fun QuickReleaseFromRunDialog(
                 }
 
                 if (isPublishing) {
-                    Surface(
-                        shape = RoundedCornerShape(tokens.smallCornerRadius),
-                        color = palette.palePink.copy(alpha = 0.55f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Text(progressLabel.ifBlank { "Memproses release..." }, fontSize = 11.sp, color = palette.dark)
-                        }
-                    }
+                    InlineLinearProgressBar(
+                        stageLabel = progressLabel.ifBlank { "Memproses release..." },
+                        percent = progressPercent
+                    )
                 }
             }
         },
@@ -1681,6 +1712,7 @@ private fun QuickReleaseFromRunDialog(
                     }
                     isPublishing = true
                     progressLabel = "Memulai proses release..."
+                    progressPercent = 4
                     appViewModel.publishRunAsRelease(
                         run = run,
                         tagName = tagName,
@@ -1688,6 +1720,10 @@ private fun QuickReleaseFromRunDialog(
                         releaseNotes = releaseNotes,
                         prerelease = isPrerelease,
                         onProgress = { progressLabel = it },
+                        onProgressPercent = { msg, pct ->
+                            progressLabel = msg
+                            progressPercent = pct
+                        },
                         onError = { err ->
                             isPublishing = false
                             toastController.showError(err)
@@ -1704,7 +1740,7 @@ private fun QuickReleaseFromRunDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
                 modifier = Modifier.testTag("publish_quick_release_btn")
             ) {
-                Text(if (isPublishing) "Mempublikasikan..." else "Publikasikan Release")
+                Text(if (isPublishing) "Publikasi ($progressPercent%)..." else "Publikasikan Release")
             }
         },
         dismissButton = {
@@ -1837,14 +1873,19 @@ private fun CiCdRunDetailDialog(
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier.height(34.dp).testTag("detail_cancel_run_btn")
                         ) {
-                            if (isCancellingThis) {
-                                CircularProgressIndicator(color = MaterialTheme.colorScheme.error, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
-                                Spacer(modifier = Modifier.width(5.dp))
-                            } else {
-                                Icon(Icons.Default.StopCircle, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(5.dp))
-                            }
-                            Text("Cancel Workflow", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                            Icon(
+                                imageVector = if (isCancellingThis) Icons.Default.HourglassBottom else Icons.Default.StopCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (isCancellingThis) "Membatalkan..." else "Cancel Workflow",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.error
+                            )
                         }
                     } else {
                         OutlinedButton(
@@ -1860,14 +1901,19 @@ private fun CiCdRunDetailDialog(
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier.height(34.dp).testTag("detail_rerun_run_btn")
                         ) {
-                            if (isRerunningThis) {
-                                CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
-                                Spacer(modifier = Modifier.width(5.dp))
-                            } else {
-                                Icon(Icons.Default.Replay, contentDescription = null, tint = palette.rose, modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(5.dp))
-                            }
-                            Text("Re-run (Commit Sama)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.dark)
+                            Icon(
+                                imageVector = if (isRerunningThis) Icons.Default.HourglassBottom else Icons.Default.Replay,
+                                contentDescription = null,
+                                tint = palette.rose,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (isRerunningThis) "Memicu..." else "Re-run (Commit Sama)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.dark
+                            )
                         }
                     }
 
@@ -1920,11 +1966,21 @@ private fun CiCdRunDetailDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
+                OperationProgressCard(
+                    progress = state.operationProgress,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                    testTagName = "cicd_detail_operation_progress_card"
+                )
+
                 when (detailTab) {
                     0 -> {
                         if (state.isLoadingJobs) {
                             Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                                CircularProgressIndicator(color = palette.rose)
+                                InlineLinearProgressBar(
+                                    stageLabel = state.operationProgress.stageLabel.ifBlank { "Mengambil daftar jobs & steps..." },
+                                    percent = state.operationProgress.percent.takeIf { it > 0 } ?: 45,
+                                    detailText = state.operationProgress.detailText
+                                )
                             }
                         } else if (state.jobs.isEmpty()) {
                             Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -2067,7 +2123,13 @@ private fun CiCdRunDetailDialog(
                                     .padding(12.dp)
                             ) {
                                 if (state.isLoadingJobLog) {
-                                    CircularProgressIndicator(color = palette.accent, modifier = Modifier.align(Alignment.Center))
+                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        InlineLinearProgressBar(
+                                            stageLabel = state.operationProgress.stageLabel.ifBlank { "Mengunduh log job..." },
+                                            percent = state.operationProgress.percent.takeIf { it > 0 } ?: 50,
+                                            detailText = state.operationProgress.detailText
+                                        )
+                                    }
                                 } else {
                                     Text(
                                         text = highlighted,
@@ -2149,10 +2211,13 @@ private fun CiCdRunDetailDialog(
                                             ) {
                                                 Button(
                                                     onClick = {
-                                                        toastController.showInfo("Mengunduh & mengekstrak ${art.name}...", isLoading = true)
+                                                        toastController.showProgress("Mengunduh & mengekstrak ${art.name}...", 4)
                                                         appViewModel.extractCiCdArtifactToCache(
                                                             artifact = art,
                                                             saveExtractedToPublicDownloads = true,
+                                                            onProgress = { s, p, d ->
+                                                                toastController.showProgress(s, p, d)
+                                                            },
                                                             onError = { toastController.showError(it) },
                                                             onSuccess = { files, savedPubCount ->
                                                                 val msg = if (savedPubCount > 0) {
@@ -2177,7 +2242,7 @@ private fun CiCdRunDetailDialog(
                                                         .testTag("artifact_unzip_btn_${art.id}")
                                                 ) {
                                                     if (isExtracting) {
-                                                        CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                                        Text("Ekstrak ${state.operationProgress.percent}%", fontSize = 10.sp, maxLines = 1, softWrap = false)
                                                     } else {
                                                         Icon(Icons.Default.Unarchive, contentDescription = null, modifier = Modifier.size(14.dp))
                                                         Spacer(modifier = Modifier.width(4.dp))
@@ -2187,9 +2252,12 @@ private fun CiCdRunDetailDialog(
 
                                                 OutlinedButton(
                                                     onClick = {
-                                                        toastController.showInfo("Mengunduh ${art.name}.zip utuh...", isLoading = true)
+                                                        toastController.showProgress("Mengunduh ${art.name}.zip utuh...", 4)
                                                         appViewModel.downloadRawCiCdArtifactZip(
                                                             artifact = art,
+                                                            onProgress = { s, p, d ->
+                                                                toastController.showProgress(s, p, d)
+                                                            },
                                                             onError = { toastController.showError(it) },
                                                             onSuccess = { rec, savedPublic ->
                                                                 if (savedPublic) {
@@ -2213,7 +2281,7 @@ private fun CiCdRunDetailDialog(
                                                         .testTag("artifact_raw_zip_btn_${art.id}")
                                                 ) {
                                                     if (isDownloadingRaw) {
-                                                        CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                                        Text("Unduh ${state.operationProgress.percent}%", fontSize = 10.sp, color = palette.rose, maxLines = 1, softWrap = false)
                                                     } else {
                                                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp), tint = palette.dark)
                                                         Spacer(modifier = Modifier.width(4.dp))

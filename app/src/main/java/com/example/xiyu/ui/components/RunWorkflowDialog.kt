@@ -259,20 +259,10 @@ fun RunWorkflowDialog(
                     )
 
                     if (isLoadingList) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 24.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                                Text("Memindai .github/workflows...", fontSize = 12.sp, color = palette.dark)
-                            }
-                        }
+                        InlineLinearProgressBar(
+                            stageLabel = "Memindai .github/workflows & branch...",
+                            percent = 45
+                        )
                     } else if (workflowFiles.isEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(tokens.cardCornerRadius),
@@ -369,13 +359,10 @@ fun RunWorkflowDialog(
 
                         // Status of workflow_dispatch
                         if (isLoadingYaml) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                                ThinHighlightText("Memeriksa pemicu workflow_dispatch pada ${selectedWorkflow?.name}...")
-                            }
+                            InlineLinearProgressBar(
+                                stageLabel = "Memeriksa pemicu workflow_dispatch pada ${selectedWorkflow?.name}...",
+                                percent = 55
+                            )
                         } else if (selectedWorkflow != null) {
                             if (currentEditorHasDispatch) {
                                 Surface(
@@ -611,13 +598,14 @@ fun RunWorkflowDialog(
                                 .testTag("confirm_run_workflow_btn")
                         ) {
                             if (isExecuting) {
-                                CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Icon(Icons.Default.HourglassBottom, contentDescription = null, tint = palette.cream, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
+                                Text("Memproses (70%)...", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             } else {
                                 Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
+                                Text(buttonText, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             }
-                            Text(buttonText, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                         }
                     }
                 }

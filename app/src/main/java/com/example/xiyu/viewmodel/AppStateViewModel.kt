@@ -8,7 +8,11 @@ import androidx.lifecycle.viewModelScope
 import androidx.work.*
 import com.example.xiyu.data.model.*
 import com.example.xiyu.data.repository.GitHubRepository
+import com.example.xiyu.ui.components.OperationProgressState
+import com.example.xiyu.ui.components.ProgressMath
+import com.example.xiyu.util.FolderSizeSummary
 import com.example.xiyu.util.PublicDownloadsHelper
+import com.example.xiyu.util.RepoTreeUtils
 import com.example.xiyu.util.UploadGarbageFilter
 import com.example.xiyu.worker.UploadWorker
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +34,11 @@ data class ExplorerUiState(
     val branches: List<GitHubBranch> = emptyList(),
     val currentPath: String = "",
     val folderCache: Map<String, List<RepoContentItem>> = emptyMap(),
+    val branchTreeCache: Map<String, List<GitTreeNode>> = emptyMap(),
+    val folderSizesCache: Map<String, Map<String, FolderSizeSummary>> = emptyMap(),
     val isLoading: Boolean = false,
+    val isLoadingTreeIndex: Boolean = false,
+    val operationProgress: OperationProgressState = OperationProgressState(),
     val hasLoadedRepos: Boolean = false
 ) {
     val activeCacheKey: String
@@ -39,8 +47,20 @@ data class ExplorerUiState(
             return "$repoName@$selectedBranch:$currentPath"
         }
 
+    val activeBranchKey: String
+        get() {
+            val repoName = selectedRepo?.fullName ?: return ""
+            return "$repoName@$selectedBranch"
+        }
+
     val currentContents: List<RepoContentItem>
         get() = folderCache[activeCacheKey] ?: emptyList()
+
+    val currentTreeNodes: List<GitTreeNode>
+        get() = branchTreeCache[activeBranchKey] ?: emptyList()
+
+    val currentFolderSizes: Map<String, FolderSizeSummary>
+        get() = folderSizesCache[activeBranchKey] ?: emptyMap()
 }
 
 data class UploaderUiState(
@@ -85,6 +105,7 @@ data class WorkflowsUiState(
     val secrets: List<RepoSecretItem> = emptyList(),
     val isLoading: Boolean = false,
     val isAutoPolling: Boolean = false,
+    val operationProgress: OperationProgressState = OperationProgressState(),
     val hasInitialized: Boolean = false
 )
 
@@ -107,12 +128,14 @@ data class CiCdMonitorUiState(
     val extractedArtifactFiles: List<ExtractedArtifactFile> = emptyList(),
     val extractedFromArtifactName: String? = null,
     val cancellingRunId: Long? = null,
-    val rerunningRunId: Long? = null
+    val rerunningRunId: Long? = null,
+    val operationProgress: OperationProgressState = OperationProgressState()
 )
 
 data class DashboardUiState(
     val repos: List<GitHubRepo> = emptyList(),
     val isLoading: Boolean = false,
+    val operationProgress: OperationProgressState = OperationProgressState(),
     val hasInitialized: Boolean = false
 )
 
@@ -188,31 +211,61 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshDashboard(onError: (String) -> Unit = {}, onSuccess: () -> Unit = {}) {
         viewModelScope.launch {
-            _dashboardState.update { it.copy(isLoading = true) }
+            _dashboardState.update {
+                it.copy(
+                    isLoading = true,
+                    operationProgress = OperationProgressState(true, "Memuat repositori GitHub...", 25)
+                )
+            }
             repository.getRepositories().fold(
                 onSuccess = { list ->
                     _dashboardState.update {
-                        it.copy(repos = list, isLoading = false, hasInitialized = true)
+                        it.copy(
+                            operationProgress = OperationProgressState(true, "Menghitung metrik & rate limit...", 78)
+                        )
                     }
                     repository.fetchRateLimit()
+                    _dashboardState.update {
+                        it.copy(
+                            repos = list,
+                            isLoading = false,
+                            operationProgress = OperationProgressState(),
+                            hasInitialized = true
+                        )
+                    }
                     onSuccess()
                 },
                 onFailure = { err ->
-                    _dashboardState.update { it.copy(isLoading = false) }
+                    _dashboardState.update {
+                        it.copy(isLoading = false, operationProgress = OperationProgressState())
+                    }
                     onError(err.localizedMessage ?: "Gagal memuat repositori")
                 }
             )
         }
     }
 
-    fun rescanAllRepositories(onDone: (String?) -> Unit = {}) {
+    fun rescanAllRepositories(
+        onProgress: (String, Int) -> Unit = { _, _ -> },
+        onDone: (String?) -> Unit = {}
+    ) {
         viewModelScope.launch {
-            _dashboardState.update { it.copy(isLoading = true) }
+            val initMsg = "Memindai ulang repositori GitHub..."
+            _dashboardState.update {
+                it.copy(isLoading = true, operationProgress = OperationProgressState(true, initMsg, 20))
+            }
+            onProgress(initMsg, 20)
             repository.getRepositories().fold(
                 onSuccess = { list ->
+                    val syncMsg = "Menyinkronkan daftar ke seluruh tab..."
                     _dashboardState.update {
-                        it.copy(repos = list, isLoading = false, hasInitialized = true)
+                        it.copy(
+                            repos = list,
+                            operationProgress = OperationProgressState(true, syncMsg, 68, "${list.size} repositori"),
+                            hasInitialized = true
+                        )
                     }
+                    onProgress(syncMsg, 68)
                     _explorerState.update { st ->
                         val kept = st.selectedRepo?.let { sel -> list.find { it.fullName == sel.fullName } } ?: list.firstOrNull()
                         st.copy(
@@ -243,11 +296,18 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                         val kept = st.selectedRepo?.let { sel -> list.find { it.fullName == sel.fullName } } ?: list.firstOrNull()
                         st.copy(repos = list, selectedRepo = kept, hasInitialized = true)
                     }
+                    onProgress("Memeriksa rate limit API...", 88)
                     repository.fetchRateLimit()
+                    onProgress("Sinkronisasi selesai!", 100)
+                    _dashboardState.update {
+                        it.copy(isLoading = false, operationProgress = OperationProgressState())
+                    }
                     onDone(null)
                 },
                 onFailure = { err ->
-                    _dashboardState.update { it.copy(isLoading = false) }
+                    _dashboardState.update {
+                        it.copy(isLoading = false, operationProgress = OperationProgressState())
+                    }
                     onDone(err.localizedMessage ?: "Gagal memindai ulang repositori")
                 }
             )
@@ -261,9 +321,18 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun updateExplorerOperationProgress(state: OperationProgressState) {
+        _explorerState.update { it.copy(operationProgress = state) }
+    }
+
     fun refreshExplorerRepos(resetPath: Boolean = false, onDone: (String?) -> Unit = {}) {
         viewModelScope.launch {
-            _explorerState.update { it.copy(isLoading = true) }
+            _explorerState.update {
+                it.copy(
+                    isLoading = true,
+                    operationProgress = OperationProgressState(true, "Memuat repositori Explorer...", 22)
+                )
+            }
             repository.getRepositories().fold(
                 onSuccess = { list ->
                     val currentSelected = _explorerState.value.selectedRepo
@@ -286,7 +355,12 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                             selectedBranch = targetBranch,
                             currentPath = targetPath,
                             hasLoadedRepos = true,
-                            isLoading = false
+                            isLoading = false,
+                            operationProgress = if (targetRepo != null) {
+                                OperationProgressState(true, "Membuka ${targetRepo.name}...", 55)
+                            } else {
+                                OperationProgressState()
+                            }
                         )
                     }
                     if (targetRepo != null) {
@@ -297,7 +371,9 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     }
                 },
                 onFailure = { err ->
-                    _explorerState.update { it.copy(isLoading = false) }
+                    _explorerState.update {
+                        it.copy(isLoading = false, operationProgress = OperationProgressState())
+                    }
                     onDone(err.localizedMessage)
                 }
             )
@@ -348,15 +424,135 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun downloadExplorerSourceZip(onError: (String) -> Unit, onSuccess: (DownloadRecord) -> Unit) {
+    fun loadExplorerTreeIndex(repo: GitHubRepo, branch: String, forceRefresh: Boolean = false) {
+        val branchKey = "${repo.fullName}@$branch"
+        if (!forceRefresh && _explorerState.value.branchTreeCache.containsKey(branchKey)) return
+        val owner = repo.fullName.substringBefore('/')
+        viewModelScope.launch {
+            _explorerState.update { it.copy(isLoadingTreeIndex = true) }
+            repository.getBranchGitTreeRecursive(owner, repo.name, branch).fold(
+                onSuccess = { nodes ->
+                    val folderSizes = withContext(Dispatchers.Default) {
+                        RepoTreeUtils.computeFolderSizes(nodes)
+                    }
+                    _explorerState.update { st ->
+                        val nextTrees = st.branchTreeCache.toMutableMap()
+                        val nextSizes = st.folderSizesCache.toMutableMap()
+                        nextTrees[branchKey] = nodes
+                        nextSizes[branchKey] = folderSizes
+                        st.copy(
+                            branchTreeCache = nextTrees,
+                            folderSizesCache = nextSizes,
+                            isLoadingTreeIndex = false
+                        )
+                    }
+                },
+                onFailure = {
+                    _explorerState.update { it.copy(isLoadingTreeIndex = false) }
+                }
+            )
+        }
+    }
+
+    fun downloadExplorerSourceZip(
+        onProgress: (String, Int, String?) -> Unit = { _, _, _ -> },
+        onError: (String) -> Unit,
+        onSuccess: (DownloadRecord, Boolean) -> Unit
+    ) {
         val st = _explorerState.value
         val repo = st.selectedRepo ?: return
         val owner = repo.fullName.substringBefore('/')
         val branch = st.selectedBranch.ifBlank { repo.defaultBranch }
+        val ctx = getApplication<Application>().applicationContext
         viewModelScope.launch {
-            repository.downloadSourceZipToDownloads(owner, repo.name, branch).fold(
-                onSuccess = { rec -> onSuccess(rec) },
-                onFailure = { err -> onError(err.localizedMessage ?: "Gagal mengunduh Source ZIP") }
+            _explorerState.update {
+                it.copy(operationProgress = OperationProgressState(true, "Menyiapkan Source ZIP...", 5))
+            }
+            repository.downloadSourceZipToDownloads(
+                owner = owner,
+                repo = repo.name,
+                branch = branch,
+                onProgress = { stage, pct, detail ->
+                    _explorerState.update {
+                        it.copy(operationProgress = OperationProgressState(true, stage, pct, detail))
+                    }
+                    onProgress(stage, pct, detail)
+                }
+            ).fold(
+                onSuccess = { rec ->
+                    var savedPublic = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        savedPublic = PublicDownloadsHelper.saveFileToPublicDownloads(
+                            context = ctx,
+                            sourceFile = File(rec.localPath),
+                            fileName = rec.fileName,
+                            mimeType = "application/zip"
+                        ).isSuccess
+                    }
+                    _explorerState.update { it.copy(operationProgress = OperationProgressState()) }
+                    onSuccess(rec, savedPublic)
+                },
+                onFailure = { err ->
+                    _explorerState.update { it.copy(operationProgress = OperationProgressState()) }
+                    onError(err.localizedMessage ?: "Gagal mengunduh Source ZIP")
+                }
+            )
+        }
+    }
+
+    fun downloadExplorerFolderAsZip(
+        folderPath: String,
+        onProgress: (String, Int, String?) -> Unit = { _, _, _ -> },
+        onError: (String) -> Unit,
+        onSuccess: (DownloadRecord, Boolean) -> Unit
+    ) {
+        val st = _explorerState.value
+        val repo = st.selectedRepo ?: return
+        val owner = repo.fullName.substringBefore('/')
+        val branch = st.selectedBranch.ifBlank { repo.defaultBranch }
+        val cachedTree = st.currentTreeNodes.takeIf { it.isNotEmpty() }
+        val ctx = getApplication<Application>().applicationContext
+
+        viewModelScope.launch {
+            _explorerState.update {
+                it.copy(
+                    operationProgress = OperationProgressState(
+                        isActive = true,
+                        stageLabel = "Mengemas folder $folderPath...",
+                        percent = 4
+                    )
+                )
+            }
+            repository.downloadFolderAsZipToDownloads(
+                owner = owner,
+                repo = repo.name,
+                branch = branch,
+                folderPath = folderPath,
+                cachedTreeNodes = cachedTree,
+                onProgress = { stage, pct, detail ->
+                    _explorerState.update {
+                        it.copy(operationProgress = OperationProgressState(true, stage, pct, detail))
+                    }
+                    onProgress(stage, pct, detail)
+                }
+            ).fold(
+                onSuccess = { rec ->
+                    var savedPublic = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        savedPublic = PublicDownloadsHelper.saveFileToPublicDownloads(
+                            context = ctx,
+                            sourceFile = File(rec.localPath),
+                            fileName = rec.fileName,
+                            mimeType = "application/zip"
+                        ).isSuccess
+                    }
+                    _explorerState.update { it.copy(operationProgress = OperationProgressState()) }
+                    onSuccess(rec, savedPublic)
+                },
+                onFailure = { err ->
+                    _explorerState.update { it.copy(operationProgress = OperationProgressState()) }
+                    onError(err.localizedMessage ?: "Gagal mengunduh folder sebagai ZIP")
+                }
             )
         }
     }
@@ -369,9 +565,18 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     ) {
         val repoFullName = _explorerState.value.selectedRepo?.fullName ?: "local/repo"
         viewModelScope.launch {
+            _explorerState.update {
+                it.copy(operationProgress = OperationProgressState(true, "Menyimpan $fileName...", 55))
+            }
             repository.saveFileBytesToInternalDownloads(repoFullName, fileName, bytes).fold(
-                onSuccess = { onSuccess(it) },
-                onFailure = { onError(it.localizedMessage ?: "Gagal menyimpan berkas") }
+                onSuccess = {
+                    _explorerState.update { st -> st.copy(operationProgress = OperationProgressState()) }
+                    onSuccess(it)
+                },
+                onFailure = {
+                    _explorerState.update { st -> st.copy(operationProgress = OperationProgressState()) }
+                    onError(it.localizedMessage ?: "Gagal menyimpan berkas")
+                }
             )
         }
     }
@@ -383,17 +588,18 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         _explorerState.update { it.copy(currentPath = path) }
 
         if (!forceNetwork && st.folderCache.containsKey(cacheKey)) {
+            loadExplorerTreeIndex(repo, st.selectedBranch, forceRefresh = false)
             onDone(null)
             return
         }
         fetchExplorerDirectory(repo, st.selectedBranch, path, forceNetwork = true, onDone = onDone)
     }
 
-    fun refreshCurrentExplorerFolder(onDone: (String?) -> Unit = {}) {
+    fun refreshCurrentExplorerFolder(forceTreeRefresh: Boolean = true, onDone: (String?) -> Unit = {}) {
         val st = _explorerState.value
         val repo = st.selectedRepo ?: return
         loadExplorerBranches(repo)
-        fetchExplorerDirectory(repo, st.selectedBranch, st.currentPath, forceNetwork = true, onDone = onDone)
+        fetchExplorerDirectory(repo, st.selectedBranch, st.currentPath, forceNetwork = true, forceTreeRefresh = forceTreeRefresh, onDone = onDone)
     }
 
     private fun fetchExplorerDirectory(
@@ -401,28 +607,42 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         branch: String,
         path: String,
         forceNetwork: Boolean,
+        forceTreeRefresh: Boolean = forceNetwork,
         onDone: (String?) -> Unit
     ) {
         val cacheKey = "${repo.fullName}@$branch:$path"
         if (!forceNetwork && _explorerState.value.folderCache.containsKey(cacheKey)) {
+            loadExplorerTreeIndex(repo, branch, forceRefresh = false)
             onDone(null)
             return
         }
         viewModelScope.launch {
-            _explorerState.update { it.copy(isLoading = true) }
+            _explorerState.update {
+                it.copy(
+                    isLoading = true,
+                    operationProgress = OperationProgressState(true, "Memuat isi ${path.ifBlank { "root" }}...", 35)
+                )
+            }
             val owner = repo.fullName.substringBefore('/')
+            loadExplorerTreeIndex(repo, branch, forceRefresh = forceTreeRefresh)
             repository.getContents(owner, repo.name, path, branch).fold(
                 onSuccess = { items ->
                     val sorted = items.sortedWith(compareBy({ it.type != "dir" }, { it.name.lowercase() }))
                     _explorerState.update { state ->
                         val updatedCache = state.folderCache.toMutableMap()
                         updatedCache[cacheKey] = sorted
-                        state.copy(folderCache = updatedCache, isLoading = false)
+                        state.copy(
+                            folderCache = updatedCache,
+                            isLoading = false,
+                            operationProgress = OperationProgressState()
+                        )
                     }
                     onDone(null)
                 },
                 onFailure = { err ->
-                    _explorerState.update { it.copy(isLoading = false) }
+                    _explorerState.update {
+                        it.copy(isLoading = false, operationProgress = OperationProgressState())
+                    }
                     onDone(err.localizedMessage ?: "Gagal memuat folder")
                 }
             )
@@ -1224,7 +1444,12 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshWorkflowRepos(onError: (String) -> Unit = {}) {
         viewModelScope.launch {
-            _workflowsState.update { it.copy(isLoading = true) }
+            _workflowsState.update {
+                it.copy(
+                    isLoading = true,
+                    operationProgress = OperationProgressState(true, "Memuat repositori Workflows...", 28)
+                )
+            }
             repository.getRepositories().fold(
                 onSuccess = { list ->
                     val prev = _workflowsState.value.selectedRepo
@@ -1235,7 +1460,8 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                             selectedRepo = target,
                             selectedBranch = target?.defaultBranch ?: "main",
                             hasInitialized = true,
-                            isLoading = false
+                            isLoading = false,
+                            operationProgress = OperationProgressState()
                         )
                     }
                     if (target != null) {
@@ -1243,7 +1469,9 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     }
                 },
                 onFailure = { err ->
-                    _workflowsState.update { it.copy(isLoading = false) }
+                    _workflowsState.update {
+                        it.copy(isLoading = false, operationProgress = OperationProgressState())
+                    }
                     onError(err.localizedMessage ?: "Gagal memuat repositori")
                 }
             )
@@ -1317,6 +1545,9 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val repo = _workflowsState.value.selectedRepo ?: return
         val owner = repo.fullName.substringBefore('/')
         viewModelScope.launch {
+            _workflowsState.update {
+                it.copy(operationProgress = OperationProgressState(true, "Mengubah default branch ke $branchName...", 35))
+            }
             repository.setDefaultBranch(owner, repo.name, branchName).fold(
                 onSuccess = {
                     val updatedRepo = repo.copy(defaultBranch = branchName)
@@ -1324,7 +1555,8 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                         st.copy(
                             selectedRepo = updatedRepo,
                             selectedBranch = branchName,
-                            repos = st.repos.map { if (it.fullName == updatedRepo.fullName) updatedRepo else it }
+                            repos = st.repos.map { if (it.fullName == updatedRepo.fullName) updatedRepo else it },
+                            operationProgress = OperationProgressState()
                         )
                     }
                     if (_explorerState.value.selectedRepo?.fullName == updatedRepo.fullName) {
@@ -1337,7 +1569,10 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     }
                     onSuccess()
                 },
-                onFailure = { onError(it.localizedMessage ?: "Gagal mengatur default branch") }
+                onFailure = {
+                    _workflowsState.update { it.copy(operationProgress = OperationProgressState()) }
+                    onError(it.localizedMessage ?: "Gagal mengatur default branch")
+                }
             )
         }
     }
@@ -1350,16 +1585,26 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val repo = _workflowsState.value.selectedRepo ?: return
         val owner = repo.fullName.substringBefore('/')
         viewModelScope.launch {
+            _workflowsState.update {
+                it.copy(operationProgress = OperationProgressState(true, "Menghapus branch $branchName...", 45))
+            }
             repository.deleteBranch(owner, repo.name, branchName).fold(
                 onSuccess = {
                     _workflowsState.update { st ->
                         val nextBranches = st.branches.filterNot { it.name == branchName }
                         val nextActive = if (st.selectedBranch == branchName) repo.defaultBranch else st.selectedBranch
-                        st.copy(branches = nextBranches, selectedBranch = nextActive)
+                        st.copy(
+                            branches = nextBranches,
+                            selectedBranch = nextActive,
+                            operationProgress = OperationProgressState()
+                        )
                     }
                     onSuccess()
                 },
-                onFailure = { onError(it.localizedMessage ?: "Gagal menghapus branch") }
+                onFailure = {
+                    _workflowsState.update { it.copy(operationProgress = OperationProgressState()) }
+                    onError(it.localizedMessage ?: "Gagal menghapus branch")
+                }
             )
         }
     }
@@ -1368,18 +1613,33 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val repo = _workflowsState.value.selectedRepo ?: return
         val tab = _workflowsState.value.selectedTab
         val owner = repo.fullName.substringBefore('/')
+        val tabLabel = when (tab) {
+            0 -> "Memuat daftar Releases..."
+            1 -> "Memuat Workflow Runs..."
+            2 -> "Memuat daftar Branches..."
+            else -> "Memuat Actions Secrets..."
+        }
 
         viewModelScope.launch {
-            _workflowsState.update { it.copy(isLoading = true) }
+            _workflowsState.update {
+                it.copy(
+                    isLoading = true,
+                    operationProgress = OperationProgressState(true, tabLabel, 35)
+                )
+            }
             when (tab) {
                 0 -> {
                     repository.getReleases(owner, repo.name).fold(
                         onSuccess = { list ->
-                            _workflowsState.update { it.copy(releases = list, isLoading = false) }
+                            _workflowsState.update {
+                                it.copy(releases = list, isLoading = false, operationProgress = OperationProgressState())
+                            }
                             onSuccess()
                         },
                         onFailure = { err ->
-                            _workflowsState.update { it.copy(isLoading = false) }
+                            _workflowsState.update {
+                                it.copy(isLoading = false, operationProgress = OperationProgressState())
+                            }
                             onError(err.localizedMessage ?: "Gagal memuat releases")
                         }
                     )
@@ -1387,12 +1647,16 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 1 -> {
                     repository.getWorkflowRuns(owner, repo.name).fold(
                         onSuccess = { runs ->
-                            _workflowsState.update { it.copy(workflowRuns = runs, isLoading = false) }
+                            _workflowsState.update {
+                                it.copy(workflowRuns = runs, isLoading = false, operationProgress = OperationProgressState())
+                            }
                             evaluateWorkflowPolling(runs)
                             onSuccess()
                         },
                         onFailure = { err ->
-                            _workflowsState.update { it.copy(isLoading = false) }
+                            _workflowsState.update {
+                                it.copy(isLoading = false, operationProgress = OperationProgressState())
+                            }
                             onError(err.localizedMessage ?: "Gagal memuat workflow runs")
                         }
                     )
@@ -1400,11 +1664,15 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 2 -> {
                     repository.getBranches(owner, repo.name).fold(
                         onSuccess = { branchList ->
-                            _workflowsState.update { it.copy(branches = branchList, isLoading = false) }
+                            _workflowsState.update {
+                                it.copy(branches = branchList, isLoading = false, operationProgress = OperationProgressState())
+                            }
                             onSuccess()
                         },
                         onFailure = { err ->
-                            _workflowsState.update { it.copy(isLoading = false) }
+                            _workflowsState.update {
+                                it.copy(isLoading = false, operationProgress = OperationProgressState())
+                            }
                             onError(err.localizedMessage ?: "Gagal memuat branches")
                         }
                     )
@@ -1412,11 +1680,15 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 3 -> {
                     repository.getRepoSecrets(owner, repo.name).fold(
                         onSuccess = { secretList ->
-                            _workflowsState.update { it.copy(secrets = secretList, isLoading = false) }
+                            _workflowsState.update {
+                                it.copy(secrets = secretList, isLoading = false, operationProgress = OperationProgressState())
+                            }
                             onSuccess()
                         },
                         onFailure = { err ->
-                            _workflowsState.update { it.copy(isLoading = false) }
+                            _workflowsState.update {
+                                it.copy(isLoading = false, operationProgress = OperationProgressState())
+                            }
                             onError(err.localizedMessage ?: "Gagal memuat Actions Secrets")
                         }
                     )
@@ -1434,12 +1706,17 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val repo = _workflowsState.value.selectedRepo ?: return
         val owner = repo.fullName.substringBefore('/')
         viewModelScope.launch {
+            _workflowsState.update {
+                it.copy(operationProgress = OperationProgressState(true, "Mengenkripsi & menyimpan $secretName...", 45))
+            }
             repository.upsertRepoSecret(owner, repo.name, secretName, secretValue).fold(
                 onSuccess = {
+                    _workflowsState.update { it.copy(operationProgress = OperationProgressState()) }
                     refreshActiveWorkflowTab()
                     onSuccess()
                 },
                 onFailure = { err ->
+                    _workflowsState.update { it.copy(operationProgress = OperationProgressState()) }
                     onError(err.localizedMessage ?: "Gagal menyimpan secret")
                 }
             )
@@ -1454,14 +1731,21 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val repo = _workflowsState.value.selectedRepo ?: return
         val owner = repo.fullName.substringBefore('/')
         viewModelScope.launch {
+            _workflowsState.update {
+                it.copy(operationProgress = OperationProgressState(true, "Menghapus secret $secretName...", 45))
+            }
             repository.deleteRepoSecret(owner, repo.name, secretName).fold(
                 onSuccess = {
                     _workflowsState.update { st ->
-                        st.copy(secrets = st.secrets.filterNot { it.name.equals(secretName, ignoreCase = true) })
+                        st.copy(
+                            secrets = st.secrets.filterNot { it.name.equals(secretName, ignoreCase = true) },
+                            operationProgress = OperationProgressState()
+                        )
                     }
                     onSuccess()
                 },
                 onFailure = { err ->
+                    _workflowsState.update { it.copy(operationProgress = OperationProgressState()) }
                     onError(err.localizedMessage ?: "Gagal menghapus secret")
                 }
             )
@@ -1506,20 +1790,33 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshCiCdRepos(onError: (String) -> Unit = {}) {
         viewModelScope.launch {
-            _cicdState.update { it.copy(isLoadingRuns = true) }
+            _cicdState.update {
+                it.copy(
+                    isLoadingRuns = true,
+                    operationProgress = OperationProgressState(true, "Memuat repositori CI/CD...", 25)
+                )
+            }
             repository.getRepositories().fold(
                 onSuccess = { list ->
                     val prev = _cicdState.value.selectedRepo
                     val target = prev?.let { p -> list.find { it.fullName == p.fullName } } ?: list.firstOrNull()
                     _cicdState.update {
-                        it.copy(repos = list, selectedRepo = target, hasInitialized = true, isLoadingRuns = false)
+                        it.copy(
+                            repos = list,
+                            selectedRepo = target,
+                            hasInitialized = true,
+                            isLoadingRuns = false,
+                            operationProgress = OperationProgressState()
+                        )
                     }
                     if (target != null) {
                         refreshCiCdRuns()
                     }
                 },
                 onFailure = { err ->
-                    _cicdState.update { it.copy(isLoadingRuns = false) }
+                    _cicdState.update {
+                        it.copy(isLoadingRuns = false, operationProgress = OperationProgressState())
+                    }
                     onError(err.localizedMessage ?: "Gagal memuat repositori")
                 }
             )
@@ -1545,15 +1842,24 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val repo = _cicdState.value.selectedRepo ?: return
         val owner = repo.fullName.substringBefore('/')
         viewModelScope.launch {
-            _cicdState.update { it.copy(isLoadingRuns = true) }
+            _cicdState.update {
+                it.copy(
+                    isLoadingRuns = true,
+                    operationProgress = OperationProgressState(true, "Memuat riwayat GitHub Actions...", 38)
+                )
+            }
             repository.getWorkflowRuns(owner, repo.name).fold(
                 onSuccess = { runs ->
-                    _cicdState.update { it.copy(runs = runs, isLoadingRuns = false) }
+                    _cicdState.update {
+                        it.copy(runs = runs, isLoadingRuns = false, operationProgress = OperationProgressState())
+                    }
                     evaluateCiCdPolling(runs)
                     onSuccess()
                 },
                 onFailure = { err ->
-                    _cicdState.update { it.copy(isLoadingRuns = false) }
+                    _cicdState.update {
+                        it.copy(isLoadingRuns = false, operationProgress = OperationProgressState())
+                    }
                     onError(err.localizedMessage ?: "Gagal memuat riwayat CI/CD")
                 }
             )
@@ -1705,7 +2011,8 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 artifacts = emptyList(),
                 extractedArtifactFiles = emptyList(),
                 extractedFromArtifactName = null,
-                isLoadingJobs = true
+                isLoadingJobs = true,
+                operationProgress = OperationProgressState(true, "Memuat job & artifak Run #${run.id}...", 25)
             )
         }
         viewModelScope.launch {
@@ -1718,7 +2025,8 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 it.copy(
                     jobs = jobsList,
                     artifacts = artList,
-                    isLoadingJobs = false
+                    isLoadingJobs = false,
+                    operationProgress = OperationProgressState(true, "Memuat log job...", 65)
                 )
             }
 
@@ -1726,6 +2034,8 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             val targetJob = jobsList.firstOrNull { it.conclusion == "failure" } ?: jobsList.firstOrNull()
             if (targetJob != null) {
                 loadCiCdJobLog(targetJob.id)
+            } else {
+                _cicdState.update { it.copy(operationProgress = OperationProgressState()) }
             }
         }
     }
@@ -1734,16 +2044,25 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val repo = _cicdState.value.selectedRepo ?: return
         val owner = repo.fullName.substringBefore('/')
         viewModelScope.launch {
-            _cicdState.update { it.copy(selectedJobId = jobId, isLoadingJobLog = true) }
+            _cicdState.update {
+                it.copy(
+                    selectedJobId = jobId,
+                    isLoadingJobLog = true,
+                    operationProgress = OperationProgressState(true, "Mengambil log job #$jobId...", 70)
+                )
+            }
             repository.getJobLogs(owner, repo.name, jobId).fold(
                 onSuccess = { text ->
-                    _cicdState.update { it.copy(rawJobLog = text, isLoadingJobLog = false) }
+                    _cicdState.update {
+                        it.copy(rawJobLog = text, isLoadingJobLog = false, operationProgress = OperationProgressState())
+                    }
                 },
                 onFailure = { err ->
                     _cicdState.update {
                         it.copy(
                             rawJobLog = "Gagal mengambil log job #$jobId: ${err.localizedMessage}",
-                            isLoadingJobLog = false
+                            isLoadingJobLog = false,
+                            operationProgress = OperationProgressState()
                         )
                     }
                     onError(err.localizedMessage ?: "Gagal memuat log job")
@@ -1755,6 +2074,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     fun extractCiCdArtifactToCache(
         artifact: WorkflowArtifact,
         saveExtractedToPublicDownloads: Boolean = true,
+        onProgress: (String, Int, String?) -> Unit = { _, _, _ -> },
         onError: (String) -> Unit,
         onSuccess: (files: List<ExtractedArtifactFile>, savedPublicCount: Int) -> Unit
     ) {
@@ -1762,16 +2082,39 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val runId = _cicdState.value.selectedRun?.id
         val owner = repo.fullName.substringBefore('/')
         viewModelScope.launch {
-            _cicdState.update { it.copy(activeArtifactId = artifact.id, extractedArtifactFiles = emptyList()) }
-            repository.downloadAndExtractArtifactToCache(owner, repo.name, artifact).fold(
+            _cicdState.update {
+                it.copy(
+                    activeArtifactId = artifact.id,
+                    extractedArtifactFiles = emptyList(),
+                    operationProgress = OperationProgressState(true, "Mengunduh ${artifact.name}...", 4)
+                )
+            }
+            repository.downloadAndExtractArtifactToCache(
+                owner = owner,
+                repo = repo.name,
+                artifact = artifact,
+                onProgress = { stage, pct, detail ->
+                    val scaledPct = ProgressMath.fractionPercent(pct, 100, 4, if (saveExtractedToPublicDownloads) 86 else 98)
+                    _cicdState.update {
+                        it.copy(operationProgress = OperationProgressState(true, stage, scaledPct, detail))
+                    }
+                    onProgress(stage, scaledPct, detail)
+                }
+            ).fold(
                 onSuccess = { files ->
                     var savedPublicCount = 0
                     if (saveExtractedToPublicDownloads) {
                         val ctx = getApplication<Application>().applicationContext
                         withContext(Dispatchers.IO) {
-                            files.forEach { fileItem ->
+                            files.forEachIndexed { idx, fileItem ->
                                 val src = File(fileItem.localCachePath)
                                 if (src.exists()) {
+                                    val savePct = ProgressMath.fractionPercent(idx + 1, files.size.coerceAtLeast(1), 88, 99)
+                                    val saveMsg = "Menyimpan ${fileItem.name}..."
+                                    _cicdState.update {
+                                        it.copy(operationProgress = OperationProgressState(true, saveMsg, savePct, fileItem.relativePath))
+                                    }
+                                    onProgress(saveMsg, savePct, fileItem.relativePath)
                                     repository.saveFileBytesToInternalDownloads(
                                         repoFullName = repo.fullName,
                                         fileName = fileItem.name,
@@ -1794,13 +2137,17 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                         it.copy(
                             activeArtifactId = null,
                             extractedArtifactFiles = files,
-                            extractedFromArtifactName = artifact.name
+                            extractedFromArtifactName = artifact.name,
+                            operationProgress = OperationProgressState()
                         )
                     }
+                    onProgress("Selesai!", 100, "${files.size} berkas")
                     onSuccess(files, savedPublicCount)
                 },
                 onFailure = { err ->
-                    _cicdState.update { it.copy(activeArtifactId = null) }
+                    _cicdState.update {
+                        it.copy(activeArtifactId = null, operationProgress = OperationProgressState())
+                    }
                     onError(err.localizedMessage ?: "Gagal mengunduh/ekstrak artifact")
                 }
             )
@@ -1809,6 +2156,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
     fun downloadRawCiCdArtifactZip(
         artifact: WorkflowArtifact,
+        onProgress: (String, Int, String?) -> Unit = { _, _, _ -> },
         onError: (String) -> Unit,
         onSuccess: (record: DownloadRecord, savedToPublicDownloads: Boolean) -> Unit
     ) {
@@ -1817,8 +2165,24 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val owner = repo.fullName.substringBefore('/')
         val ctx = getApplication<Application>().applicationContext
         viewModelScope.launch {
-            _cicdState.update { it.copy(activeRawZipArtifactId = artifact.id) }
-            repository.downloadArtifactToInternalStorage(owner, repo.name, artifact, runId).fold(
+            _cicdState.update {
+                it.copy(
+                    activeRawZipArtifactId = artifact.id,
+                    operationProgress = OperationProgressState(true, "Menyiapkan unduhan ${artifact.name}.zip...", 5)
+                )
+            }
+            repository.downloadArtifactToInternalStorage(
+                owner = owner,
+                repo = repo.name,
+                artifact = artifact,
+                runId = runId,
+                onProgress = { stage, pct, detail ->
+                    _cicdState.update {
+                        it.copy(operationProgress = OperationProgressState(true, stage, pct, detail))
+                    }
+                    onProgress(stage, pct, detail)
+                }
+            ).fold(
                 onSuccess = { rec ->
                     var savedPublic = false
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1830,11 +2194,15 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                         )
                         savedPublic = pubRes.isSuccess
                     }
-                    _cicdState.update { it.copy(activeRawZipArtifactId = null) }
+                    _cicdState.update {
+                        it.copy(activeRawZipArtifactId = null, operationProgress = OperationProgressState())
+                    }
                     onSuccess(rec, savedPublic)
                 },
                 onFailure = { err ->
-                    _cicdState.update { it.copy(activeRawZipArtifactId = null) }
+                    _cicdState.update {
+                        it.copy(activeRawZipArtifactId = null, operationProgress = OperationProgressState())
+                    }
                     onError(err.localizedMessage ?: "Gagal mengunduh file ZIP artifak")
                 }
             )
@@ -1895,6 +2263,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         releaseNotes: String,
         prerelease: Boolean,
         onProgress: (String) -> Unit,
+        onProgressPercent: (String, Int) -> Unit = { _, _ -> },
         onError: (String) -> Unit,
         onSuccess: (GitHubRelease, Int) -> Unit
     ) {
@@ -1905,7 +2274,9 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val owner = repo.fullName.substringBefore('/')
         viewModelScope.launch {
             try {
-                onProgress("Memeriksa artifak build Run #${run.id}...")
+                val msg0 = "Memeriksa artifak build Run #${run.id}..."
+                onProgress(msg0)
+                onProgressPercent(msg0, 6)
                 val artifacts = repository.getWorkflowArtifacts(owner, repo.name, run.id)
                     .getOrElse { err ->
                         onError(err.localizedMessage ?: "Gagal membaca artifak build")
@@ -1914,10 +2285,19 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     .filter { !it.expired }
 
                 val attachments = mutableListOf<ReleaseAssetAttachment>()
-                for (artifact in artifacts) {
+                for ((aIdx, artifact) in artifacts.withIndex()) {
+                    val basePct = ProgressMath.fractionPercent(aIdx, artifacts.size.coerceAtLeast(1), 10, 50)
                     onProgress("Mengekstrak ${artifact.name}.zip untuk mencari .apk...")
-                    val extracted = repository.downloadAndExtractArtifactToCache(owner, repo.name, artifact)
-                        .getOrDefault(emptyList())
+                    onProgressPercent("Mengekstrak ${artifact.name}.zip...", basePct)
+                    val extracted = repository.downloadAndExtractArtifactToCache(
+                        owner = owner,
+                        repo = repo.name,
+                        artifact = artifact,
+                        onProgress = { s, p, _ ->
+                            val mapped = ProgressMath.fractionPercent(p, 100, basePct, basePct + 35)
+                            onProgressPercent(s, mapped)
+                        }
+                    ).getOrDefault(emptyList())
                     val apkFiles = extracted.filter { it.isApk }
                     if (apkFiles.isNotEmpty()) {
                         apkFiles.forEach { apk ->
@@ -1935,6 +2315,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
                 if (attachments.isEmpty()) {
                     onProgress("Tidak ada .apk di artifak — membuat Release metadata saja...")
+                    onProgressPercent("Membuat Release metadata...", 55)
                 }
 
                 val relRes = repository.createReleaseWithAssets(
@@ -1945,11 +2326,16 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     body = releaseNotes.trim(),
                     prerelease = prerelease,
                     assets = attachments,
-                    onProgress = onProgress
+                    onProgress = onProgress,
+                    onProgressPercent = { s, p ->
+                        val mapped = ProgressMath.fractionPercent(p, 100, 55, 100)
+                        onProgressPercent(s, mapped)
+                    }
                 )
                 repository.clearCiCdArtifactCache()
                 relRes.fold(
                     onSuccess = { rel ->
+                        onProgressPercent("Release ${rel.tagName} dipublikasikan!", 100)
                         onSuccess(rel, attachments.size)
                     },
                     onFailure = { err ->

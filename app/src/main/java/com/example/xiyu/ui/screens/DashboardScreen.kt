@@ -117,7 +117,13 @@ fun DashboardScreen(
         }
         ThinHighlightText("kruzenlab-uploader · Cloud Git Engine siap digunakan.")
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(10.dp))
+
+        OperationProgressCard(
+            progress = dashState.operationProgress,
+            modifier = Modifier.padding(bottom = 10.dp),
+            testTagName = "dashboard_operation_progress_card"
+        )
 
         // Account status card with live rate limit
         Surface(
@@ -368,7 +374,10 @@ fun DashboardScreen(
 
                 IconButton(
                     onClick = {
-                        appViewModel.rescanAllRepositories { err ->
+                        toastController.showProgress("Memindai ulang repositori...", 15)
+                        appViewModel.rescanAllRepositories(
+                            onProgress = { s, p -> toastController.showProgress(s, p) }
+                        ) { err ->
                             if (err == null) toastController.showSuccess("Scan ulang semua tab selesai!")
                             else toastController.showError(err)
                         }
@@ -428,8 +437,12 @@ fun DashboardScreen(
         }
 
         if (isLoadingRepos) {
-            Box(modifier = Modifier.fillMaxWidth().height(100.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
+                InlineLinearProgressBar(
+                    stageLabel = dashState.operationProgress.stageLabel.ifBlank { "Memuat daftar repositori GitHub..." },
+                    percent = dashState.operationProgress.percent.takeIf { it > 0 } ?: 35,
+                    detailText = dashState.operationProgress.detailText
+                )
             }
         } else if (filteredRepos.isEmpty()) {
             Surface(
@@ -594,11 +607,12 @@ fun DashboardScreen(
             onConfirmDelete = {
                 val owner = target.fullName.substringBefore('/')
                 coroutineScope.launch {
-                    toastController.showInfo("Menghapus repositori ${target.name}...", isLoading = true)
+                    toastController.showProgress("Menghapus repositori ${target.name}...", 40)
                     repository.deleteRepository(owner, target.name).fold(
                         onSuccess = {
-                            toastController.showSuccess("Repositori ${target.name} berhasil dihapus!")
+                            toastController.showProgress("Menyegarkan daftar repositori...", 85)
                             appViewModel.rescanAllRepositories()
+                            toastController.showSuccess("Repositori ${target.name} berhasil dihapus!")
                         },
                         onFailure = { err ->
                             toastController.showError("Gagal menghapus repositori: ${err.localizedMessage}")

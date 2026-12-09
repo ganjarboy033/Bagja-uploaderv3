@@ -314,9 +314,10 @@ class MainActivity : ComponentActivity() {
             val clientSecret = OAuthHelper.getClientSecret(this)
 
             lifecycleScope.launch {
-                toastController.showInfo("Menukarkan kode otorisasi GitHub...", isLoading = true)
+                toastController.showProgress("Menukarkan kode otorisasi GitHub...", 35)
                 OAuthHelper.exchangeCodeForToken(clientId, clientSecret, code).fold(
                     onSuccess = { token ->
+                        toastController.showProgress("Memuat profil GitHub...", 75)
                         appViewModel.repository.loginWithToken(token, isOAuth = true).fold(
                             onSuccess = { profile ->
                                 toastController.showSuccess("Berhasil masuk sebagai @${profile.login} via Chrome!")

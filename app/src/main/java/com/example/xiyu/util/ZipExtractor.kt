@@ -2,11 +2,13 @@ package com.example.xiyu.util
 
 import android.util.Base64
 import com.example.xiyu.data.model.FileEntry
+import com.example.xiyu.ui.components.ProgressMath
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.InputStream
 import java.util.zip.ZipInputStream
 
@@ -46,6 +48,23 @@ object ZipExtractor {
             .replace(Regex("^/+"), "")
     }
 
+    private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
+        var bytesRead: Long = 0L
+            private set
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b != -1) bytesRead++
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) bytesRead += n
+            return n
+        }
+    }
+
     /**
      * Disk-backed streaming extraction supporting large archives (10MB - 100MB/file, 500MB/batch)
      * without holding Base64 blobs in JVM RAM.
@@ -55,17 +74,21 @@ object ZipExtractor {
         stagingDir: File,
         removeGit: Boolean = false,
         smartGitignore: Boolean = false,
-        onProgress: (Int, String, Long) -> Unit = { _, _, _ -> }
+        expectedInputBytes: Long = -1L,
+        onProgress: (Int, String, Long) -> Unit = { _, _, _ -> },
+        onProgressPercent: (percent: Int, fileCount: Int, currentPath: String, cumulativeBytes: Long) -> Unit = { _, _, _, _ -> }
     ): List<FileEntry> {
         if (!stagingDir.exists()) stagingDir.mkdirs()
 
         val entries = mutableListOf<FileEntry>()
-        val zis = ZipInputStream(inputStream)
+        val countingStream = CountingInputStream(inputStream)
+        val zis = ZipInputStream(countingStream)
         var zipEntry = zis.nextEntry
         val buffer = ByteArray(8192)
         var cumulativeBytes = 0L
         var index = 0
         var parsedGitignore = SmartGitignoreFilter.ParsedRules()
+        onProgressPercent(4, 0, "Membaca arsip...", 0L)
 
         while (zipEntry != null) {
             val name = cleanPath(zipEntry.name)
@@ -112,7 +135,14 @@ object ZipExtractor {
                     )
                 )
 
+                val pct = ProgressMath.streamDownloadPercent(
+                    bytesRead = countingStream.bytesRead,
+                    contentLength = expectedInputBytes,
+                    minPct = 6,
+                    maxPct = 98
+                )
                 onProgress(entries.size, name, cumulativeBytes)
+                onProgressPercent(pct, entries.size, name, cumulativeBytes)
             }
 
             zis.closeEntry()
@@ -145,6 +175,7 @@ object ZipExtractor {
             }
         }
 
+        onProgressPercent(100, filteredEntries.size, "Ekstraksi ZIP selesai", cumulativeBytes)
         return filteredEntries
     }
 
@@ -155,7 +186,9 @@ object ZipExtractor {
         inputStream: InputStream,
         targetPath: String,
         stagingDir: File,
-        onProgress: (Long) -> Unit = {}
+        expectedInputBytes: Long = -1L,
+        onProgress: (Long) -> Unit = {},
+        onProgressPercent: (percent: Int, bytesRead: Long) -> Unit = { _, _ -> }
     ): FileEntry {
         if (!stagingDir.exists()) stagingDir.mkdirs()
         val clean = cleanPath(targetPath)
@@ -163,6 +196,8 @@ object ZipExtractor {
         val buffer = ByteArray(8192)
         var readBytes: Int
         var total = 0L
+        var lastPct = 4
+        onProgressPercent(4, 0L)
 
         FileOutputStream(outFile).use { fos ->
             while (inputStream.read(buffer).also { readBytes = it } != -1) {
@@ -172,11 +207,15 @@ object ZipExtractor {
                     throw IllegalStateException("Berkas \"$clean\" melebihi batas 100 MB per file GitHub.")
                 }
                 fos.write(buffer, 0, readBytes)
-                if (total % (512 * 1024) < 8192) {
+                val pct = ProgressMath.streamDownloadPercent(total, expectedInputBytes, 5, 98)
+                if (pct > lastPct || total % (512 * 1024) < 8192) {
+                    lastPct = pct
                     onProgress(total)
+                    onProgressPercent(pct, total)
                 }
             }
         }
+        onProgressPercent(100, total)
 
         return FileEntry(
             path = clean,

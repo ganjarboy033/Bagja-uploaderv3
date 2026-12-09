@@ -8,6 +8,7 @@ import com.example.xiyu.data.api.GitHubApiService
 import com.example.xiyu.data.database.AppDatabaseHelper
 import com.example.xiyu.data.database.CommitRecord
 import com.example.xiyu.data.model.*
+import com.example.xiyu.ui.components.ProgressMath
 import com.example.xiyu.util.NotificationHelper
 import com.example.xiyu.util.SealedBoxCrypto
 import com.google.gson.Gson
@@ -465,6 +466,48 @@ class GitHubRepository(private val context: Context) {
         }
     }
 
+    suspend fun getBranchGitTreeRecursive(
+        owner: String,
+        repo: String,
+        branch: String
+    ): Result<List<GitTreeNode>> = withContext(Dispatchers.IO) {
+        val currentToken = _token.value
+        val cleanBranch = branch.ifBlank { "main" }
+        if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            return@withContext Result.success(
+                listOf(
+                    GitTreeNode(".github", "040000", "tree", "d0001", 0),
+                    GitTreeNode(".github/workflows", "040000", "tree", "d0002", 0),
+                    GitTreeNode(".github/workflows/build.yml", "100644", "blob", "f0003", 1040),
+                    GitTreeNode(".github/workflows/release.yml", "100644", "blob", "f0004", 980),
+                    GitTreeNode("app", "040000", "tree", "d1234", 0),
+                    GitTreeNode("app/src", "040000", "tree", "d1235", 0),
+                    GitTreeNode("app/src/MainActivity.kt", "100644", "blob", "f5555", 2420),
+                    GitTreeNode("app/build.gradle.kts", "100644", "blob", "f4444", 1220),
+                    GitTreeNode("docs", "040000", "tree", "d5678", 0),
+                    GitTreeNode("docs/notes.md", "100644", "blob", "f6666", 400),
+                    GitTreeNode("README.md", "100644", "blob", "f1111", 512),
+                    GitTreeNode("package.json", "100644", "blob", "f2222", 340),
+                    GitTreeNode(".gitignore", "100644", "blob", "f3333", 120),
+                    GitTreeNode("Makefile", "100644", "blob", "f3334", 95)
+                )
+            )
+        }
+        try {
+            val authHeader = "Bearer $currentToken"
+            val refResp = api.getBranchRef(authHeader, owner, repo, cleanBranch)
+            if (!refResp.isSuccessful || refResp.body() == null) {
+                return@withContext Result.failure(Exception("Branch $cleanBranch tidak ditemukan (HTTP ${refResp.code()})"))
+            }
+            val commitSha = refResp.body()!!.`object`.sha
+            val commit = api.getCommit(authHeader, owner, repo, commitSha)
+            val treeResp = api.getGitTree(authHeader, owner, repo, commit.tree.sha, recursive = 1)
+            Result.success(treeResp.tree)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun getSingleFileContent(
         owner: String,
         repo: String,
@@ -620,14 +663,18 @@ jobs:
         owner: String,
         repo: String,
         branch: String,
-        folderPath: String
+        folderPath: String,
+        onProgress: (String, Int) -> Unit = { _, _ -> }
     ): Result<CommitResult> = withContext(Dispatchers.IO) {
         val currentToken = _token.value
         val cleanPrefix = folderPath.trim().removePrefix("/").removeSuffix("/") + "/"
+        onProgress("Mempersiapkan penghapusan $cleanPrefix...", 10)
 
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            onProgress("Membangun ulang Git tree (Demo)...", 70)
             val sha = "kzdel" + (1000..9999).random()
             dbHelper.addInMemoryLog("DELETE", "/repos/$owner/$repo/git/trees (demo)", 200, 35, "Atomic delete folder $cleanPrefix")
+            onProgress("Folder berhasil dihapus!", 100)
             return@withContext Result.success(
                 CommitResult(
                     success = true,
@@ -640,21 +687,25 @@ jobs:
 
         try {
             val authHeader = "Bearer $currentToken"
+            onProgress("Membaca referensi branch $branch...", 20)
             val refResp = api.getBranchRef(authHeader, owner, repo, branch)
             if (!refResp.isSuccessful || refResp.body() == null) {
                 return@withContext Result.failure(Exception("Branch $branch not found (HTTP ${refResp.code()})"))
             }
 
             val parentCommitSha = refResp.body()!!.`object`.sha
+            onProgress("Mengambil indeks Git tree...", 38)
             val parentCommit = api.getCommit(authHeader, owner, repo, parentCommitSha)
             val fullTree = api.getGitTree(authHeader, owner, repo, parentCommit.tree.sha, recursive = 1)
 
             // Keep only blobs outside the deleted folder prefix
+            onProgress("Menyaring berkas yang dipertahankan...", 58)
             val remainingBlobs = fullTree.tree
                 .filter { it.type == "blob" && !it.path.startsWith(cleanPrefix) }
                 .map { TreeItem(path = it.path, mode = it.mode, type = "blob", sha = it.sha) }
 
             // Create brand new root tree without base_tree so deleted paths vanish cleanly
+            onProgress("Membuat Git tree baru...", 76)
             val newTreeResp = api.createTree(
                 auth = authHeader,
                 owner = owner,
@@ -662,6 +713,7 @@ jobs:
                 request = TreeRequest(tree = remainingBlobs, baseTree = null)
             )
 
+            onProgress("Membuat commit penghapusan...", 90)
             val commitResp = api.createCommit(
                 auth = authHeader,
                 owner = owner,
@@ -692,6 +744,7 @@ jobs:
                     htmlUrl = commitResp.htmlUrl ?: "https://github.com/$owner/$repo/commit/${commitResp.sha}"
                 )
             )
+            onProgress("Selesai!", 100)
 
             Result.success(
                 CommitResult(
@@ -812,11 +865,14 @@ jobs:
         body: String,
         prerelease: Boolean = false,
         assets: List<ReleaseAssetAttachment> = emptyList(),
-        onProgress: (String) -> Unit = {}
+        onProgress: (String) -> Unit = {},
+        onProgressPercent: (String, Int) -> Unit = { _, _ -> }
     ): Result<GitHubRelease> = withContext(Dispatchers.IO) {
         val currentToken = _token.value
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
-            onProgress("Mempublikasikan demo release & ${assets.size} lampiran...")
+            val msg = "Mempublikasikan demo release & ${assets.size} lampiran..."
+            onProgress(msg)
+            onProgressPercent(msg, 65)
             val demoRel = GitHubRelease(
                 id = System.currentTimeMillis(),
                 tagName = tagName,
@@ -827,12 +883,15 @@ jobs:
                 htmlUrl = "https://github.com/$owner/$repo/releases/tag/$tagName"
             )
             dbHelper.addInMemoryLog("POST", "/repos/$owner/$repo/releases (demo)", 201, 40, "Release $tagName + ${assets.size} assets")
+            onProgressPercent("Release berhasil dipublikasikan!", 100)
             return@withContext Result.success(demoRel)
         }
 
         try {
             val authHeader = "Bearer $currentToken"
-            onProgress("Membuat release $tagName di GitHub...")
+            val initMsg = "Membuat release $tagName di GitHub..."
+            onProgress(initMsg)
+            onProgressPercent(initMsg, 15)
             val release = api.createRelease(
                 auth = authHeader,
                 owner = owner,
@@ -850,7 +909,10 @@ jobs:
             val baseUploadUrl = rawUploadUrl.substringBefore("{")
 
             assets.forEachIndexed { idx, asset ->
-                onProgress("Mengunggah asset ${idx + 1}/${assets.size}: ${asset.displayName}...")
+                val stepMsg = "Mengunggah asset ${idx + 1}/${assets.size}: ${asset.displayName}..."
+                val pct = ProgressMath.fractionPercent(idx, assets.size.coerceAtLeast(1), 25, 95)
+                onProgress(stepMsg)
+                onProgressPercent(stepMsg, pct)
                 val bytes = readAttachmentBytes(asset)
                 val encodedName = URLEncoder.encode(asset.displayName, "UTF-8")
                 val targetUrl = "$baseUploadUrl?name=$encodedName"
@@ -870,8 +932,11 @@ jobs:
                     throw Exception("Gagal unggah asset ${asset.displayName} (HTTP ${resp.code}): $errText")
                 }
                 resp.close()
+                val donePct = ProgressMath.fractionPercent(idx + 1, assets.size.coerceAtLeast(1), 25, 98)
+                onProgressPercent("Asset ${idx + 1}/${assets.size} selesai", donePct)
             }
 
+            onProgressPercent("Release $tagName siap!", 100)
             Result.success(release)
         } catch (e: Exception) {
             Result.failure(e)
@@ -1066,7 +1131,8 @@ jobs:
     suspend fun downloadAndExtractArtifactToCache(
         owner: String,
         repo: String,
-        artifact: WorkflowArtifact
+        artifact: WorkflowArtifact,
+        onProgress: (stage: String, percent: Int, detail: String?) -> Unit = { _, _, _ -> }
     ): Result<List<ExtractedArtifactFile>> = withContext(Dispatchers.IO) {
         val currentToken = _token.value
         val cacheRoot = getCiCdArtifactCacheDir()
@@ -1074,6 +1140,7 @@ jobs:
         val extractDir = File(cacheRoot, "extracted_${artifact.id}_${System.currentTimeMillis()}").apply { mkdirs() }
 
         try {
+            onProgress("Mengunduh artifak ${artifact.name}...", 5, null)
             if (_isDemoMode.value || currentToken.isNullOrBlank()) {
                 ZipOutputStream(FileOutputStream(tempZip)).use { zos ->
                     zos.putNextEntry(ZipEntry("apk/debug/app-debug.apk"))
@@ -1093,29 +1160,48 @@ jobs:
                     zos.write(sampleGradleLog.toByteArray())
                     zos.closeEntry()
                 }
+                onProgress("Mengekstrak isi ZIP...", 65, null)
             } else {
                 val resp = api.downloadArtifactZip("Bearer $currentToken", owner, repo, artifact.id)
                 if (!resp.isSuccessful || resp.body() == null) {
                     return@withContext Result.failure(Exception("Gagal mengunduh artifact ZIP (HTTP ${resp.code()})"))
                 }
-                resp.body()!!.byteStream().use { input ->
+                val body = resp.body()!!
+                val totalLen = body.contentLength().takeIf { it > 0 } ?: artifact.sizeInBytes
+                var bytesReadTotal = 0L
+                var lastReportedPct = 5
+                body.byteStream().use { input ->
                     FileOutputStream(tempZip).use { output ->
                         val buf = ByteArray(8192)
                         var n: Int
                         while (input.read(buf).also { n = it } != -1) {
                             output.write(buf, 0, n)
+                            bytesReadTotal += n
+                            val pct = ProgressMath.streamDownloadPercent(bytesReadTotal, totalLen, 5, 62)
+                            if (pct > lastReportedPct) {
+                                lastReportedPct = pct
+                                onProgress(
+                                    "Mengunduh artifak ${artifact.name}...",
+                                    pct,
+                                    com.example.xiyu.util.ZipExtractor.formatSize(bytesReadTotal)
+                                )
+                            }
                         }
                     }
                 }
             }
 
+            onProgress("Mengekstrak arsip artifak...", 68, null)
             val extractedList = mutableListOf<ExtractedArtifactFile>()
             val extractRootCanonical = extractDir.canonicalPath
             val textExtensions = setOf("log", "txt", "json", "yml", "yaml", "md", "xml", "kt", "kts", "pro", "properties")
+            val zipTotalBytes = tempZip.length().coerceAtLeast(1L)
+            var extractedIdx = 0
 
             ZipInputStream(FileInputStream(tempZip)).use { zis ->
                 var entry = zis.nextEntry
                 val buf = ByteArray(8192)
+                var extractedBytesAcc = 0L
                 while (entry != null) {
                     if (!entry.isDirectory) {
                         val relPath = entry.name.replace("\\", "/").removePrefix("/")
@@ -1129,6 +1215,7 @@ jobs:
                             var n: Int
                             while (zis.read(buf).also { n = it } != -1) {
                                 fos.write(buf, 0, n)
+                                extractedBytesAcc += n
                             }
                         }
                         val fileName = targetFile.name
@@ -1143,6 +1230,9 @@ jobs:
                                 isTextLike = ext in textExtensions
                             )
                         )
+                        extractedIdx++
+                        val pct = ProgressMath.streamDownloadPercent(extractedBytesAcc, zipTotalBytes * 2, 70, 96)
+                        onProgress("Mengekstrak ($extractedIdx berkas)...", pct, relPath)
                     }
                     zis.closeEntry()
                     entry = zis.nextEntry
@@ -1151,6 +1241,7 @@ jobs:
 
             // Delete temporary .zip immediately after extraction
             tempZip.delete()
+            onProgress("Ekstraksi selesai!", 100, "${extractedList.size} berkas")
             dbHelper.addInMemoryLog(
                 "GET",
                 "/actions/artifacts/${artifact.id}/zip",
@@ -1364,14 +1455,16 @@ jobs:
         owner: String,
         repo: String,
         artifact: WorkflowArtifact,
-        runId: Long
+        runId: Long,
+        onProgress: (stage: String, percent: Int, detail: String?) -> Unit = { _, _, _ -> }
     ): Result<DownloadRecord> = withContext(Dispatchers.IO) {
         val currentToken = _token.value
         val fileName = "${artifact.name.replace("\\s+".toRegex(), "_")}.zip"
         val destFile = File(getDownloadsDir(), "${System.currentTimeMillis()}_$fileName")
+        onProgress("Menyiapkan unduhan $fileName...", 5, null)
 
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
-            // Create a valid demo ZIP containing a sample APK marker entry so user can inspect/test
+            onProgress("Membuat arsip artifak (Demo)...", 60, fileName)
             java.util.zip.ZipOutputStream(FileOutputStream(destFile)).use { zos ->
                 zos.putNextEntry(java.util.zip.ZipEntry("app-debug.apk"))
                 zos.write("PK\u0003\u0004KruzenLab Demo APK Artifact for $owner/$repo Run #$runId".toByteArray())
@@ -1386,6 +1479,7 @@ jobs:
                 sourceRunId = runId
             )
             val id = dbHelper.insertDownload(rec)
+            onProgress("Unduhan selesai!", 100, com.example.xiyu.util.ZipExtractor.formatSize(rec.sizeBytes))
             return@withContext Result.success(rec.copy(id = id))
         }
 
@@ -1396,9 +1490,27 @@ jobs:
                 return@withContext Result.failure(Exception("Gagal mengunduh artifak (HTTP ${resp.code()})"))
             }
 
-            resp.body()!!.byteStream().use { input ->
+            val body = resp.body()!!
+            val totalLen = body.contentLength().takeIf { it > 0 } ?: artifact.sizeInBytes
+            var readTotal = 0L
+            var lastPct = 5
+            body.byteStream().use { input ->
                 FileOutputStream(destFile).use { output ->
-                    input.copyTo(output)
+                    val buf = ByteArray(8192)
+                    var n: Int
+                    while (input.read(buf).also { n = it } != -1) {
+                        output.write(buf, 0, n)
+                        readTotal += n
+                        val pct = ProgressMath.streamDownloadPercent(readTotal, totalLen, 5, 96)
+                        if (pct > lastPct) {
+                            lastPct = pct
+                            onProgress(
+                                "Mengunduh $fileName...",
+                                pct,
+                                com.example.xiyu.util.ZipExtractor.formatSize(readTotal)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1412,6 +1524,7 @@ jobs:
             )
             val id = dbHelper.insertDownload(rec)
             dbHelper.addInMemoryLog("GET", "/actions/artifacts/${artifact.id}/zip", 200, 120, "Saved $fileName")
+            onProgress("Unduhan selesai!", 100, com.example.xiyu.util.ZipExtractor.formatSize(rec.sizeBytes))
             Result.success(rec.copy(id = id))
         } catch (e: Exception) {
             if (destFile.exists()) destFile.delete()
@@ -1440,11 +1553,17 @@ jobs:
         Result.success(rec.copy(id = id))
     }
 
-    suspend fun extractZipDownloadEntry(downloadRecord: DownloadRecord): Result<List<DownloadRecord>> = withContext(Dispatchers.IO) {
+    suspend fun extractZipDownloadEntry(
+        downloadRecord: DownloadRecord,
+        onProgress: (stage: String, percent: Int) -> Unit = { _, _ -> }
+    ): Result<List<DownloadRecord>> = withContext(Dispatchers.IO) {
         val srcFile = File(downloadRecord.localPath)
         if (!srcFile.exists()) return@withContext Result.failure(Exception("File tidak ditemukan di penyimpanan internal"))
 
+        onProgress("Membaca isi ${downloadRecord.fileName}...", 10)
         val extractedRecords = mutableListOf<DownloadRecord>()
+        val totalZipSize = srcFile.length().coerceAtLeast(1L)
+        var outBytesAcc = 0L
         ZipInputStream(srcFile.inputStream()).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
@@ -1454,6 +1573,7 @@ jobs:
                     FileOutputStream(outFile).use { out ->
                         zis.copyTo(out)
                     }
+                    outBytesAcc += outFile.length()
                     val fType = when {
                         outName.endsWith(".apk", true) -> "apk"
                         outName.endsWith(".zip", true) -> "zip"
@@ -1470,11 +1590,14 @@ jobs:
                     )
                     val id = dbHelper.insertDownload(rec)
                     extractedRecords.add(rec.copy(id = id))
+                    val pct = ProgressMath.streamDownloadPercent(outBytesAcc, totalZipSize * 2, 15, 95)
+                    onProgress("Mengekstrak ${extractedRecords.size}: $outName", pct)
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
             }
         }
+        onProgress("Ekstraksi selesai!", 100)
         Result.success(extractedRecords)
     }
 
@@ -1596,14 +1719,17 @@ jobs:
     suspend fun downloadSourceZipToDownloads(
         owner: String,
         repo: String,
-        branch: String
+        branch: String,
+        onProgress: (stage: String, percent: Int, detail: String?) -> Unit = { _, _, _ -> }
     ): Result<DownloadRecord> = withContext(Dispatchers.IO) {
         val currentToken = _token.value
         val safeBranch = branch.ifBlank { "main" }.replace("/", "_")
         val fileName = "$repo-$safeBranch.zip"
         val destFile = File(getDownloadsDir(), "${System.currentTimeMillis()}_$fileName")
+        onProgress("Menghubungi GitHub untuk $fileName...", 5, null)
 
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+            onProgress("Mengemas Source ZIP (Demo)...", 55, fileName)
             ZipOutputStream(FileOutputStream(destFile)).use { zos ->
                 zos.putNextEntry(ZipEntry("$repo-$safeBranch/README.md"))
                 zos.write("# $owner/$repo ($branch)\n\nDemo source ZIP snapshot by kruzenlab-uploader.\n".toByteArray())
@@ -1629,6 +1755,7 @@ jobs:
                 targetRoute = "downloads",
                 isDownload = true
             )
+            onProgress("Source ZIP tersimpan!", 100, com.example.xiyu.util.ZipExtractor.formatSize(rec.sizeBytes))
             return@withContext Result.success(rec.copy(id = id))
         }
 
@@ -1637,9 +1764,27 @@ jobs:
             if (!resp.isSuccessful || resp.body() == null) {
                 return@withContext Result.failure(Exception("Gagal unduh Source ZIP (HTTP ${resp.code()})"))
             }
-            resp.body()!!.byteStream().use { input ->
+            val body = resp.body()!!
+            val totalLen = body.contentLength()
+            var readTotal = 0L
+            var lastPct = 5
+            body.byteStream().use { input ->
                 FileOutputStream(destFile).use { output ->
-                    input.copyTo(output)
+                    val buf = ByteArray(8192)
+                    var n: Int
+                    while (input.read(buf).also { n = it } != -1) {
+                        output.write(buf, 0, n)
+                        readTotal += n
+                        val pct = ProgressMath.streamDownloadPercent(readTotal, totalLen, 8, 96)
+                        if (pct > lastPct) {
+                            lastPct = pct
+                            onProgress(
+                                "Mengunduh $fileName...",
+                                pct,
+                                com.example.xiyu.util.ZipExtractor.formatSize(readTotal)
+                            )
+                        }
+                    }
                 }
             }
             val rec = DownloadRecord(
@@ -1658,6 +1803,129 @@ jobs:
                 targetRoute = "downloads",
                 isDownload = true
             )
+            onProgress("Source ZIP selesai diunduh!", 100, com.example.xiyu.util.ZipExtractor.formatSize(rec.sizeBytes))
+            Result.success(rec.copy(id = id))
+        } catch (e: Exception) {
+            if (destFile.exists()) destFile.delete()
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Downloads a single folder (all nested files recursively) from GitHub and packages it into a .zip file,
+     * preserving the folder hierarchy and emitting deterministic 0–100% progress.
+     */
+    suspend fun downloadFolderAsZipToDownloads(
+        owner: String,
+        repo: String,
+        branch: String,
+        folderPath: String,
+        cachedTreeNodes: List<GitTreeNode>? = null,
+        onProgress: (stage: String, percent: Int, detail: String?) -> Unit = { _, _, _ -> }
+    ): Result<DownloadRecord> = withContext(Dispatchers.IO) {
+        val currentToken = _token.value
+        val cleanFolder = folderPath.replace("\\", "/").trim('/')
+        val cleanBranch = branch.ifBlank { "main" }
+        val safeBranch = cleanBranch.replace("/", "_")
+        val folderBaseName = cleanFolder.substringAfterLast('/').ifBlank { repo }
+        val fileName = "${folderBaseName}-${safeBranch}.zip"
+        val destFile = File(getDownloadsDir(), "${System.currentTimeMillis()}_$fileName")
+
+        try {
+            onProgress("Memindai isi folder $cleanFolder...", 4, null)
+            val treeNodes = if (!cachedTreeNodes.isNullOrEmpty()) {
+                cachedTreeNodes
+            } else {
+                getBranchGitTreeRecursive(owner, repo, cleanBranch)
+                    .getOrElse { return@withContext Result.failure(it) }
+            }
+
+            val prefix = if (cleanFolder.isEmpty()) "" else "$cleanFolder/"
+            val blobs = treeNodes.filter { node ->
+                node.type == "blob" && (prefix.isEmpty() || node.path.startsWith(prefix) || node.path == cleanFolder)
+            }
+            if (blobs.isEmpty()) {
+                return@withContext Result.failure(Exception("Folder \"$cleanFolder\" tidak memiliki berkas untuk dikemas ke ZIP."))
+            }
+
+            val parentBase = if (cleanFolder.contains('/')) cleanFolder.substringBeforeLast('/') + "/" else ""
+            val totalFiles = blobs.size
+            onProgress("Mengemas $totalFiles berkas ke $fileName...", 8, "0/$totalFiles")
+
+            ZipOutputStream(FileOutputStream(destFile)).use { zos ->
+                blobs.forEachIndexed { idx, node ->
+                    val entryPath = if (cleanFolder.isEmpty()) {
+                        node.path.trimStart('/')
+                    } else if (parentBase.isNotEmpty() && node.path.startsWith(parentBase)) {
+                        node.path.removePrefix(parentBase).trimStart('/')
+                    } else {
+                        node.path.trimStart('/')
+                    }
+
+                    val rawBytes: ByteArray = if (_isDemoMode.value || currentToken.isNullOrBlank()) {
+                        val demoItem = getSingleFileContent(owner, repo, node.path, cleanBranch).getOrNull()
+                        val b64 = demoItem?.content
+                        if (!b64.isNullOrBlank()) {
+                            runCatching { Base64.decode(b64.replace("\n", ""), Base64.DEFAULT) }
+                                .getOrElse { b64.toByteArray(Charsets.UTF_8) }
+                        } else {
+                            "// Demo content for ${node.path}\n".toByteArray(Charsets.UTF_8)
+                        }
+                    } else {
+                        val authHeader = "Bearer $currentToken"
+                        val blobResp = api.getBlob(authHeader, owner, repo, node.sha)
+                        if (blobResp.isSuccessful && blobResp.body() != null) {
+                            val b = blobResp.body()!!
+                            if (b.encoding.equals("base64", ignoreCase = true) || b.encoding.isBlank()) {
+                                runCatching { Base64.decode(b.content.replace("\n", ""), Base64.DEFAULT) }
+                                    .getOrElse { b.content.toByteArray(Charsets.UTF_8) }
+                            } else {
+                                b.content.toByteArray(Charsets.UTF_8)
+                            }
+                        } else {
+                            val singleItem = getSingleFileContent(owner, repo, node.path, cleanBranch)
+                                .getOrElse { throw Exception("Gagal mengambil berkas ${node.path} (HTTP ${blobResp.code()})") }
+                            val b64 = singleItem.content.orEmpty()
+                            runCatching { Base64.decode(b64.replace("\n", ""), Base64.DEFAULT) }
+                                .getOrElse { b64.toByteArray(Charsets.UTF_8) }
+                        }
+                    }
+
+                    if (entryPath.isNotBlank()) {
+                        zos.putNextEntry(ZipEntry(entryPath))
+                        zos.write(rawBytes)
+                        zos.closeEntry()
+                    }
+
+                    val pct = ProgressMath.fractionPercent(idx + 1, totalFiles, 10, 96)
+                    onProgress("Mengemas folder ZIP (${idx + 1}/$totalFiles)...", pct, node.path)
+                }
+            }
+
+            val rec = DownloadRecord(
+                repoFullName = "$owner/$repo",
+                fileName = fileName,
+                fileType = "zip",
+                localPath = destFile.absolutePath,
+                sizeBytes = destFile.length(),
+                sourceRunId = null
+            )
+            val id = dbHelper.insertDownload(rec)
+            dbHelper.addInMemoryLog(
+                "GET",
+                "/repos/$owner/$repo/folder-zip/$cleanFolder",
+                200,
+                120,
+                "Packaged $totalFiles files -> $fileName"
+            )
+            NotificationHelper.notifyActivity(
+                context,
+                title = "Folder ZIP Tersimpan",
+                message = "$fileName ($totalFiles berkas · ${com.example.xiyu.util.ZipExtractor.formatSize(rec.sizeBytes)}) siap di Downloads.",
+                targetRoute = "downloads",
+                isDownload = true
+            )
+            onProgress("Folder ZIP selesai!", 100, "$totalFiles berkas · ${com.example.xiyu.util.ZipExtractor.formatSize(rec.sizeBytes)}")
             Result.success(rec.copy(id = id))
         } catch (e: Exception) {
             if (destFile.exists()) destFile.delete()
@@ -2255,7 +2523,8 @@ jobs:
 
     suspend fun duplicateRepository(
         options: DuplicateRepoOptions,
-        onProgress: (String) -> Unit = {}
+        onProgress: (String) -> Unit = {},
+        onProgressPercent: (String, Int) -> Unit = { _, _ -> }
     ): Result<GitHubRepo> = withContext(Dispatchers.IO) {
         val currentToken = _token.value
         val srcOwner = options.sourceOwner.trim()
@@ -2268,7 +2537,9 @@ jobs:
         }
 
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
-            onProgress("Menyalin struktur tree & branch $srcOwner/$srcRepo...")
+            val msg = "Menyalin struktur tree & branch $srcOwner/$srcRepo..."
+            onProgress(msg)
+            onProgressPercent(msg, 55)
             val finalName = if (checkRepoNameAvailable(destOwner, normalizedNewName).getOrDefault(true)) {
                 normalizedNewName
             } else {
@@ -2289,22 +2560,29 @@ jobs:
                 )
             )
             dbHelper.addInMemoryLog("POST", "/repos/$srcOwner/$srcRepo/duplicate (demo)", 201, 45, "Duplicated to ${created.fullName}")
+            onProgressPercent("Duplikasi selesai!", 100)
             return@withContext Result.success(created)
         }
 
         try {
             val authHeader = "Bearer $currentToken"
-            onProgress("Memvalidasi repositori sumber $srcOwner/$srcRepo...")
+            val m1 = "Memvalidasi repositori sumber $srcOwner/$srcRepo..."
+            onProgress(m1)
+            onProgressPercent(m1, 5)
             val srcInfo = getRepositoryPublicInfo(srcOwner, srcRepo).getOrElse { return@withContext Result.failure(it) }
 
-            onProgress("Memeriksa ketersediaan nama $destOwner/$normalizedNewName...")
+            val m2 = "Memeriksa ketersediaan nama $destOwner/$normalizedNewName..."
+            onProgress(m2)
+            onProgressPercent(m2, 12)
             val finalRepoName = if (checkRepoNameAvailable(destOwner, normalizedNewName).getOrDefault(true)) {
                 normalizedNewName
             } else {
                 suggestAvailableCopyName(destOwner, normalizedNewName.removeSuffix("-copy"), "-copy")
             }
 
-            onProgress("Membuat repositori tujuan $finalRepoName...")
+            val m3 = "Membuat repositori tujuan $finalRepoName..."
+            onProgress(m3)
+            onProgressPercent(m3, 18)
             val newRepo = createRepository(
                 name = finalRepoName,
                 description = options.description?.ifBlank { null } ?: "Mirror/Copy of $srcOwner/$srcRepo",
@@ -2326,7 +2604,11 @@ jobs:
 
             for ((bIdx, branchObj) in branchesToCopy.withIndex()) {
                 val bName = branchObj.name
-                onProgress("Menyalin branch ${bIdx + 1}/${branchesToCopy.size}: $bName...")
+                val bStart = ProgressMath.fractionPercent(bIdx, branchesToCopy.size.coerceAtLeast(1), 22, 92)
+                val bEnd = ProgressMath.fractionPercent(bIdx + 1, branchesToCopy.size.coerceAtLeast(1), 22, 95)
+                val bMsg = "Menyalin branch ${bIdx + 1}/${branchesToCopy.size}: $bName..."
+                onProgress(bMsg)
+                onProgressPercent(bMsg, bStart)
                 val srcCommit = api.getCommit(authHeader, srcOwner, srcRepo, branchObj.commit.sha)
                 val srcTree = api.getGitTree(authHeader, srcOwner, srcRepo, srcCommit.tree.sha, recursive = 1)
                 val blobs = srcTree.tree.filter { it.type == "blob" }
@@ -2337,9 +2619,10 @@ jobs:
                     val targetBlobSha = if (cachedSha != null) {
                         cachedSha
                     } else {
-                        if (idx % 10 == 0 || blobs.size <= 15) {
-                            onProgress("[$bName] Menyalin blob ${idx + 1}/${blobs.size}: ${node.path}")
-                        }
+                        val blobMsg = "[$bName] Menyalin blob ${idx + 1}/${blobs.size}: ${node.path}"
+                        val blobPct = ProgressMath.fractionPercent(idx + 1, blobs.size.coerceAtLeast(1), bStart, bEnd - 2)
+                        onProgress(blobMsg)
+                        onProgressPercent(blobMsg, blobPct)
                         val srcBlobResp = api.getBlob(authHeader, srcOwner, srcRepo, node.sha)
                         if (!srcBlobResp.isSuccessful || srcBlobResp.body() == null) {
                             throw Exception("Gagal membaca blob ${node.path} (HTTP ${srcBlobResp.code()})")
@@ -2391,6 +2674,7 @@ jobs:
                 copiedBranchNames.add(bName)
             }
 
+            onProgressPercent("Menyelesaikan konfigurasi repo...", 97)
             if (srcInfo.defaultBranch.isNotBlank() && srcInfo.defaultBranch != newRepo.defaultBranch && copiedBranchNames.contains(srcInfo.defaultBranch)) {
                 setDefaultBranch(destOwner, newRepo.name, srcInfo.defaultBranch)
             }
@@ -2409,6 +2693,7 @@ jobs:
                 message = "$srcOwner/$srcRepo -> ${newRepo.fullName} (${copiedBranchNames.size} branch)",
                 targetRoute = "dashboard"
             )
+            onProgressPercent("Duplikasi selesai!", 100)
             Result.success(newRepo)
         } catch (e: Exception) {
             Result.failure(e)
@@ -2500,14 +2785,17 @@ jobs:
         upstreamOwner: String,
         upstreamRepo: String,
         upstreamBranch: String,
-        onProgress: (String) -> Unit = {}
+        onProgress: (String) -> Unit = {},
+        onProgressPercent: (String, Int) -> Unit = { _, _ -> }
     ): Result<CommitResult> = withContext(Dispatchers.IO) {
         val currentToken = _token.value
         val upstreamFull = "$upstreamOwner/$upstreamRepo"
         val targetFull = "$targetOwner/$targetRepo"
 
         if (_isDemoMode.value || currentToken.isNullOrBlank()) {
-            onProgress("Menyinkronkan pembaruan dari $upstreamFull@$upstreamBranch...")
+            val m = "Menyinkronkan pembaruan dari $upstreamFull@$upstreamBranch..."
+            onProgress(m)
+            onProgressPercent(m, 60)
             dbHelper.saveRepoUpstream(
                 RepoUpstreamEntity(
                     repoFullName = targetFull,
@@ -2517,6 +2805,7 @@ jobs:
                 )
             )
             dbHelper.addInMemoryLog("POST", "/repos/$targetFull/upstream-sync (demo)", 200, 35, "Synced from $upstreamFull")
+            onProgressPercent("Sinkronisasi selesai!", 100)
             return@withContext Result.success(
                 CommitResult(
                     success = true,
@@ -2529,7 +2818,9 @@ jobs:
 
         try {
             val authHeader = "Bearer $currentToken"
-            onProgress("Membaca tree terbaru dari $upstreamFull ($upstreamBranch)...")
+            val m1 = "Membaca tree terbaru dari $upstreamFull ($upstreamBranch)..."
+            onProgress(m1)
+            onProgressPercent(m1, 12)
             val upRef = api.getBranchRef(authHeader, upstreamOwner, upstreamRepo, upstreamBranch)
             if (!upRef.isSuccessful || upRef.body() == null) {
                 return@withContext Result.failure(Exception("Branch upstream $upstreamBranch tidak ditemukan"))
@@ -2538,6 +2829,7 @@ jobs:
             val upBlobs = api.getGitTree(authHeader, upstreamOwner, upstreamRepo, upCommit.tree.sha, recursive = 1)
                 .tree.filter { it.type == "blob" }
 
+            onProgressPercent("Membandingkan tree lokal...", 26)
             val dstRef = api.getBranchRef(authHeader, targetOwner, targetRepo, targetBranch)
             val dstParentSha = if (dstRef.isSuccessful) dstRef.body()?.`object`?.sha else null
             val dstExistingTree = if (!dstParentSha.isNullOrBlank()) {
@@ -2552,6 +2844,7 @@ jobs:
 
             if (changedOrNew.isEmpty()) {
                 dbHelper.markUpstreamSynced(targetFull)
+                onProgressPercent("Sudah sinkron penuh!", 100)
                 return@withContext Result.success(
                     CommitResult(success = true, commitSha = dstParentSha, fullName = targetFull, fileCount = 0)
                 )
@@ -2559,7 +2852,10 @@ jobs:
 
             val updatedTreeItems = mutableListOf<TreeItem>()
             changedOrNew.forEachIndexed { idx, node ->
-                onProgress("Sinkronisasi ${idx + 1}/${changedOrNew.size}: ${node.path}")
+                val msg = "Sinkronisasi ${idx + 1}/${changedOrNew.size}: ${node.path}"
+                val pct = ProgressMath.fractionPercent(idx + 1, changedOrNew.size, 30, 88)
+                onProgress(msg)
+                onProgressPercent(msg, pct)
                 val blobResp = api.getBlob(authHeader, upstreamOwner, upstreamRepo, node.sha)
                 if (!blobResp.isSuccessful || blobResp.body() == null) {
                     throw Exception("Gagal membaca blob upstream ${node.path}")
@@ -2574,7 +2870,9 @@ jobs:
                 updatedTreeItems.add(TreeItem(path = node.path, mode = node.mode, type = "blob", sha = newBlob.sha))
             }
 
-            onProgress("Membuat commit sinkronisasi upstream...")
+            val commitMsg = "Membuat commit sinkronisasi upstream..."
+            onProgress(commitMsg)
+            onProgressPercent(commitMsg, 94)
             val baseTreeSha = if (!dstParentSha.isNullOrBlank()) {
                 api.getCommit(authHeader, targetOwner, targetRepo, dstParentSha).tree.sha
             } else null
@@ -2620,6 +2918,7 @@ jobs:
                     htmlUrl = commit.htmlUrl ?: "https://github.com/$targetFull/commit/${commit.sha}"
                 )
             )
+            onProgressPercent("Sinkronisasi selesai!", 100)
             Result.success(
                 CommitResult(
                     success = true,

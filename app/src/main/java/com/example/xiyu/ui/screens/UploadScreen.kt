@@ -95,6 +95,7 @@ fun UploadScreen(
     var isScanningRepos by remember { mutableStateOf(false) }
     var isExtracting by remember { mutableStateOf(false) }
     var intakeProgressText by remember { mutableStateOf("") }
+    var intakeProgress by remember { mutableStateOf(OperationProgressState()) }
 
     // Link / Paste transient fields
     var linkUrl by remember { mutableStateOf("") }
@@ -211,20 +212,30 @@ fun UploadScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             isExtracting = true
-            intakeProgressText = "Memulai pembacaan arsip..."
             val displayName = resolveDisplayName(uri)
             val isZip = displayName.endsWith(".zip", ignoreCase = true)
             val rawMode = state.archiveMode == UploadArchiveMode.RAW_ZIP || !isZip
-
-            toastController.showInfo(
-                if (rawMode) "Streaming berkas $displayName (maks 100 MB)..."
-                else "Mengekstrak arsip $displayName ke staging disk (maks 500 MB)...",
-                isLoading = true
-            )
+            val startMsg = if (rawMode) "Streaming berkas $displayName..." else "Mengekstrak arsip $displayName..."
+            intakeProgressText = startMsg
+            intakeProgress = OperationProgressState(isActive = true, stageLabel = startMsg, percent = 2, detailText = displayName)
+            toastController.showProgress(startMsg, 2, displayName)
 
             scope.launch {
                 try {
                     val loaded = withContext(Dispatchers.IO) {
+                        var expectedBytes = -1L
+                        try {
+                            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                                if (cursor.moveToFirst()) {
+                                    val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                                    if (idx >= 0 && !cursor.isNull(idx)) expectedBytes = cursor.getLong(idx)
+                                }
+                            }
+                            if (expectedBytes <= 0L) {
+                                expectedBytes = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                            }
+                        } catch (_: Exception) {}
+
                         val stagingDir = File(
                             appViewModel.repository.getIntakeStagingDir(),
                             "imp_${System.currentTimeMillis()}"
@@ -234,19 +245,37 @@ fun UploadScreen(
                         input.use { stream ->
                             if (rawMode) {
                                 listOf(
-                                    ZipExtractor.readRawToStaging(stream, displayName, stagingDir) { bytesRead ->
-                                        intakeProgressText = "Streaming ${ZipExtractor.formatSize(bytesRead)}..."
-                                    }
+                                    ZipExtractor.readRawToStaging(
+                                        inputStream = stream,
+                                        targetPath = displayName,
+                                        stagingDir = stagingDir,
+                                        expectedInputBytes = expectedBytes,
+                                        onProgressPercent = { pct, bytesRead ->
+                                            val label = "Streaming ${displayName} (${ZipExtractor.formatSize(bytesRead)})"
+                                            scope.launch {
+                                                intakeProgressText = label
+                                                intakeProgress = OperationProgressState(true, label, pct, displayName)
+                                                toastController.showProgress(label, pct, displayName)
+                                            }
+                                        }
+                                    )
                                 )
                             } else {
                                 ZipExtractor.extractZipToStaging(
                                     inputStream = stream,
                                     stagingDir = stagingDir,
                                     removeGit = state.removeGitFolders,
-                                    smartGitignore = appConfig.enableSmartGitignore
-                                ) { count, path, totalBytes ->
-                                    intakeProgressText = "$count berkas (${ZipExtractor.formatSize(totalBytes)}): $path"
-                                }
+                                    smartGitignore = appConfig.enableSmartGitignore,
+                                    expectedInputBytes = expectedBytes,
+                                    onProgressPercent = { pct, count, path, totalBytes ->
+                                        val label = "Ekstrak $count berkas (${ZipExtractor.formatSize(totalBytes)})"
+                                        scope.launch {
+                                            intakeProgressText = "$label: $path"
+                                            intakeProgress = OperationProgressState(true, label, pct, path)
+                                            toastController.showProgress(label, pct, path)
+                                        }
+                                    }
+                                )
                             }
                         }
                     }
@@ -261,6 +290,7 @@ fun UploadScreen(
                 } finally {
                     isExtracting = false
                     intakeProgressText = ""
+                    intakeProgress = OperationProgressState()
                 }
             }
         }
@@ -272,7 +302,8 @@ fun UploadScreen(
         if (treeUri != null) {
             isExtracting = true
             intakeProgressText = "Memindai struktur folder..."
-            toastController.showInfo("Memindai folder perangkat ke staging disk...", isLoading = true)
+            intakeProgress = OperationProgressState(isActive = true, stageLabel = "Memindai folder perangkat...", percent = 2)
+            toastController.showProgress("Memindai folder perangkat...", 2)
 
             scope.launch {
                 try {
@@ -287,10 +318,16 @@ fun UploadScreen(
                             stagingDir = stagingDir,
                             removeGit = state.removeGitFolders,
                             includeParentFolder = state.includeParentFolderInPath,
-                            smartGitignore = appConfig.enableSmartGitignore
-                        ) { count, relPath, cumulativeBytes ->
-                            intakeProgressText = "$count file (${ZipExtractor.formatSize(cumulativeBytes)}): $relPath"
-                        }
+                            smartGitignore = appConfig.enableSmartGitignore,
+                            onProgressPercent = { pct, count, relPath, cumulativeBytes ->
+                                val label = "Impor $count berkas (${ZipExtractor.formatSize(cumulativeBytes)})"
+                                scope.launch {
+                                    intakeProgressText = "$label: $relPath"
+                                    intakeProgress = OperationProgressState(true, label, pct, relPath)
+                                    toastController.showProgress(label, pct, relPath)
+                                }
+                            }
+                        )
                     }
                     handleIncomingBatch(
                         incoming = result.entries,
@@ -303,6 +340,7 @@ fun UploadScreen(
                 } finally {
                     isExtracting = false
                     intakeProgressText = ""
+                    intakeProgress = OperationProgressState()
                 }
             }
         }
@@ -536,7 +574,13 @@ fun UploadScreen(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         if (isExtracting) {
-                                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                                            Text(
+                                                text = "${intakeProgress.percent}%",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp,
+                                                color = palette.rose
+                                            )
                                         } else {
                                             Icon(Icons.Default.CloudUpload, null, tint = palette.rose, modifier = Modifier.size(24.dp))
                                         }
@@ -549,15 +593,20 @@ fun UploadScreen(
                                         color = palette.dark
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = when {
-                                            isExtracting && intakeProgressText.isNotBlank() -> intakeProgressText
-                                            state.archiveName != null -> "${state.entries.size} files siap (${ZipExtractor.formatSize(chosenTotalBytes)})"
-                                            else -> "Streaming disk hingga 100 MB/file · 500 MB/batch · 100% tanpa filter ekstensi"
-                                        },
-                                        fontSize = 11.sp,
-                                        color = palette.textMuted
-                                    )
+                                    if (isExtracting) {
+                                        InlineLinearProgressBar(
+                                            stageLabel = intakeProgress.stageLabel.ifBlank { intakeProgressText },
+                                            percent = intakeProgress.percent,
+                                            detailText = intakeProgress.detailText
+                                        )
+                                    } else {
+                                        Text(
+                                            text = if (state.archiveName != null) "${state.entries.size} files siap (${ZipExtractor.formatSize(chosenTotalBytes)})"
+                                            else "Streaming disk hingga 100 MB/file · 500 MB/batch · 100% tanpa filter ekstensi",
+                                            fontSize = 11.sp,
+                                            color = palette.textMuted
+                                        )
+                                    }
 
                                     Spacer(modifier = Modifier.height(14.dp))
 
@@ -742,31 +791,66 @@ fun UploadScreen(
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.fillMaxWidth().testTag("link_url_input")
                                 )
+                                if (isExtracting && sourceMode == SourceMode.LINK) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    InlineLinearProgressBar(
+                                        stageLabel = intakeProgress.stageLabel.ifBlank { "Mengunduh arsip dari URL..." },
+                                        percent = intakeProgress.percent,
+                                        detailText = intakeProgress.detailText
+                                    )
+                                }
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Button(
                                     onClick = {
                                         if (linkUrl.isNotBlank()) {
                                             isExtracting = true
-                                            intakeProgressText = "Mengunduh arsip dari URL..."
+                                            val fileName = linkUrl.substringAfterLast("/").ifBlank { "archive.zip" }
+                                            intakeProgressText = "Menghubungi URL..."
+                                            intakeProgress = OperationProgressState(true, "Menghubungi URL...", 3, fileName)
                                             val rawMode = state.archiveMode == UploadArchiveMode.RAW_ZIP
-                                            toastController.showInfo("Mengunduh arsip dari URL ke staging disk...", isLoading = true)
+                                            toastController.showProgress("Mengunduh $fileName...", 3, linkUrl)
                                             scope.launch {
                                                 try {
-                                                    val fileName = linkUrl.substringAfterLast("/").ifBlank { "archive.zip" }
                                                     val loaded = withContext(Dispatchers.IO) {
                                                         val stagingDir = File(
                                                             appViewModel.repository.getIntakeStagingDir(),
                                                             "url_${System.currentTimeMillis()}"
                                                         ).apply { mkdirs() }
-                                                        URL(linkUrl).openStream().use { stream ->
+                                                        val conn = URL(linkUrl).openConnection()
+                                                        conn.connectTimeout = 15000
+                                                        conn.readTimeout = 30000
+                                                        val contentLen = conn.contentLengthLong
+                                                        conn.getInputStream().use { stream ->
                                                             if (rawMode) {
-                                                                listOf(ZipExtractor.readRawToStaging(stream, fileName, stagingDir))
+                                                                listOf(
+                                                                    ZipExtractor.readRawToStaging(
+                                                                        inputStream = stream,
+                                                                        targetPath = fileName,
+                                                                        stagingDir = stagingDir,
+                                                                        expectedInputBytes = contentLen,
+                                                                        onProgressPercent = { pct, bytes ->
+                                                                            val lbl = "Mengunduh $fileName (${ZipExtractor.formatSize(bytes)})"
+                                                                            scope.launch {
+                                                                                intakeProgress = OperationProgressState(true, lbl, pct, fileName)
+                                                                                toastController.showProgress(lbl, pct, fileName)
+                                                                            }
+                                                                        }
+                                                                    )
+                                                                )
                                                             } else {
                                                                 ZipExtractor.extractZipToStaging(
                                                                     inputStream = stream,
                                                                     stagingDir = stagingDir,
                                                                     removeGit = state.removeGitFolders,
-                                                                    smartGitignore = appConfig.enableSmartGitignore
+                                                                    smartGitignore = appConfig.enableSmartGitignore,
+                                                                    expectedInputBytes = contentLen,
+                                                                    onProgressPercent = { pct, count, path, totalBytes ->
+                                                                        val lbl = "Unduh & ekstrak $count file (${ZipExtractor.formatSize(totalBytes)})"
+                                                                        scope.launch {
+                                                                            intakeProgress = OperationProgressState(true, lbl, pct, path)
+                                                                            toastController.showProgress(lbl, pct, path)
+                                                                        }
+                                                                    }
                                                                 )
                                                             }
                                                         }
@@ -782,6 +866,7 @@ fun UploadScreen(
                                                 } finally {
                                                     isExtracting = false
                                                     intakeProgressText = ""
+                                                    intakeProgress = OperationProgressState()
                                                 }
                                             }
                                         }
@@ -791,7 +876,7 @@ fun UploadScreen(
                                     shape = RoundedCornerShape(20.dp),
                                     modifier = Modifier.testTag("fetch_link_btn")
                                 ) {
-                                    Text("Unduh & Proses", fontSize = 12.sp)
+                                    Text(if (isExtracting) "Memproses (${intakeProgress.percent}%)" else "Unduh & Proses", fontSize = 12.sp)
                                 }
                             }
                         }
@@ -1088,7 +1173,10 @@ fun UploadScreen(
                         IconButton(
                             onClick = {
                                 isScanningRepos = true
-                                appViewModel.rescanAllRepositories { err ->
+                                toastController.showProgress("Memindai ulang repositori...", 15)
+                                appViewModel.rescanAllRepositories(
+                                    onProgress = { s, p -> toastController.showProgress(s, p) }
+                                ) { err ->
                                     isScanningRepos = false
                                     if (err == null) toastController.showSuccess("Daftar repositori dipindai ulang!")
                                     else toastController.showError(err)
@@ -1096,14 +1184,14 @@ fun UploadScreen(
                             },
                             enabled = !isScanningRepos,
                             modifier = Modifier
-                                .size(42.dp)
+                                .size(48.dp)
                                 .testTag("uploader_rescan_repos_btn")
                         ) {
-                            if (isScanningRepos) {
-                                CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(Icons.Default.Sync, contentDescription = "Scan Ulang Repo", tint = palette.rose)
-                            }
+                            Icon(
+                                imageVector = if (isScanningRepos) Icons.Default.HourglassBottom else Icons.Default.Sync,
+                                contentDescription = "Scan Ulang Repo",
+                                tint = palette.rose
+                            )
                         }
                     }
 
@@ -1455,9 +1543,14 @@ fun UploadScreen(
                             .testTag("push_to_github_btn")
                     ) {
                         if (state.isUploading) {
-                            CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(state.stageText.ifEmpty { "Upload Latar Belakang Berjalan…" }, fontSize = 12.sp, maxLines = 1)
+                            Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "${state.progressPercent.coerceIn(0, 100)}% · ${state.stageText.ifEmpty { "Upload Berjalan…" }}",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         } else {
                             Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))

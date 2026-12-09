@@ -223,6 +223,14 @@ fun WorkflowReleaseScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 150.dp),
             verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)
         ) {
+            if (state.operationProgress.isActive) {
+                item(key = "workflows_operation_progress") {
+                    OperationProgressCard(
+                        progress = state.operationProgress,
+                        testTagName = "workflows_operation_progress_card"
+                    )
+                }
+            }
             // Header with Scan Ulang Repo & Refresh
             item(key = "workflows_header") {
                 Row(
@@ -255,7 +263,10 @@ fun WorkflowReleaseScreen(
                         IconButton(
                             onClick = {
                                 isScanningRepos = true
-                                appViewModel.rescanAllRepositories { err ->
+                                toastController.showProgress("Memindai ulang repositori...", 15)
+                                appViewModel.rescanAllRepositories(
+                                    onProgress = { s, p -> toastController.showProgress(s, p) }
+                                ) { err ->
                                     isScanningRepos = false
                                     if (err == null) {
                                         appViewModel.refreshActiveWorkflowTab()
@@ -270,11 +281,11 @@ fun WorkflowReleaseScreen(
                                 .size(48.dp)
                                 .testTag("workflows_rescan_repos_btn")
                         ) {
-                            if (isScanningRepos) {
-                                CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(Icons.Default.Sync, contentDescription = "Scan Ulang Repo", tint = palette.rose)
-                            }
+                            Icon(
+                                imageVector = if (isScanningRepos) Icons.Default.HourglassBottom else Icons.Default.Sync,
+                                contentDescription = "Scan Ulang Repo",
+                                tint = palette.rose
+                            )
                         }
 
                         RefreshIconButton(
@@ -424,10 +435,14 @@ fun WorkflowReleaseScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 48.dp),
+                            .padding(vertical = 24.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        CircularProgressIndicator()
+                        InlineLinearProgressBar(
+                            stageLabel = state.operationProgress.stageLabel.ifBlank { "Memuat data workflow..." },
+                            percent = state.operationProgress.percent.takeIf { it > 0 } ?: 35,
+                            detailText = state.operationProgress.detailText
+                        )
                     }
                 }
             } else {
@@ -459,13 +474,14 @@ fun WorkflowReleaseScreen(
                         onOpenDetail = { selectedRunForDetail = it },
                         onRerun = { runId ->
                             coroutineScope.launch {
-                                toastController.showInfo("Memicu re-run workflow #$runId...", isLoading = true)
+                                toastController.showProgress("Memicu re-run workflow #$runId...", 35)
                                 selectedRepo?.let { r ->
                                     val owner = r.fullName.substringBefore('/')
                                     repository.rerunWorkflow(owner, r.name, runId).fold(
                                         onSuccess = {
-                                            toastController.showSuccess("Workflow re-run berhasil dipicu!")
+                                            toastController.showProgress("Menyegarkan riwayat workflow...", 85)
                                             appViewModel.refreshActiveWorkflowTab()
+                                            toastController.showSuccess("Workflow re-run berhasil dipicu!")
                                         },
                                         onFailure = { err ->
                                             toastController.showError("Gagal re-run: ${err.localizedMessage}")
@@ -492,7 +508,7 @@ fun WorkflowReleaseScreen(
                             toastController.showSuccess("Active branch: $branchName (tersinkron ke Files)")
                         },
                         onSetDefault = { branchName ->
-                            toastController.showInfo("Mengatur $branchName sebagai default...", isLoading = true)
+                            toastController.showProgress("Mengatur $branchName sebagai default...", 35)
                             appViewModel.setWorkflowDefaultBranch(
                                 branchName = branchName,
                                 onError = { toastController.showError(it) },
@@ -588,7 +604,7 @@ fun WorkflowReleaseScreen(
             confirmText = "Hapus Secret",
             isDestructive = true,
             onConfirm = {
-                toastController.showInfo("Menghapus secret $targetSecret...", isLoading = true)
+                toastController.showProgress("Menghapus secret $targetSecret...", 40)
                 appViewModel.deleteWorkflowSecret(
                     secretName = targetSecret,
                     onError = { toastController.showError(it) },
@@ -608,6 +624,8 @@ fun WorkflowReleaseScreen(
         val attachments = remember { mutableStateListOf<ReleaseAssetAttachment>() }
         var showInternalPicker by remember { mutableStateOf(false) }
         var isPublishing by remember { mutableStateOf(false) }
+        var publishStage by remember { mutableStateOf("") }
+        var publishPercent by remember { mutableIntStateOf(0) }
 
         val deviceAssetLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -724,15 +742,24 @@ fun WorkflowReleaseScreen(
                     }
 
                     ThinHighlightText("Asset APK/ZIP akan diunggah langsung ke upload_url Release GitHub.")
+
+                    if (isPublishing) {
+                        InlineLinearProgressBar(
+                            stageLabel = publishStage.ifBlank { "Mempublikasikan release $tagName..." },
+                            percent = publishPercent
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
                         isPublishing = true
+                        publishStage = "Mempublikasikan release $tagName..."
+                        publishPercent = 8
                         val owner = selectedRepo.fullName.substringBefore('/')
                         coroutineScope.launch {
-                            toastController.showInfo("Mempublikasikan release $tagName...", isLoading = true)
+                            toastController.showProgress("Mempublikasikan release $tagName...", 8)
                             repository.createReleaseWithAssets(
                                 owner = owner,
                                 repo = selectedRepo.name,
@@ -741,7 +768,14 @@ fun WorkflowReleaseScreen(
                                 body = releaseBody.trim(),
                                 prerelease = isPrerelease,
                                 assets = attachments.toList(),
-                                onProgress = { msg -> toastController.showInfo(msg, isLoading = true) }
+                                onProgress = { msg -> publishStage = msg },
+                                onProgressPercent = { msg, pct ->
+                                    coroutineScope.launch {
+                                        publishStage = msg
+                                        publishPercent = pct
+                                        toastController.showProgress(msg, pct)
+                                    }
+                                }
                             ).fold(
                                 onSuccess = {
                                     isPublishing = false
@@ -758,8 +792,7 @@ fun WorkflowReleaseScreen(
                     },
                     enabled = !isPublishing && tagName.isNotBlank()
                 ) {
-                    if (isPublishing) CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                    else Text("Publikasikan")
+                    Text(if (isPublishing) "Publikasi ($publishPercent%)" else "Publikasikan")
                 }
             },
             dismissButton = {
@@ -872,11 +905,12 @@ fun WorkflowReleaseScreen(
                         val owner = selectedRepo.fullName.substringBefore('/')
                         showCreateBranchDialog = false
                         coroutineScope.launch {
-                            toastController.showInfo("Membuat branch $bName...", isLoading = true)
+                            toastController.showProgress("Membuat branch $bName...", 35)
                             repository.createBranch(owner, selectedRepo.name, bName, sha).fold(
                                 onSuccess = {
-                                    toastController.showSuccess("Branch $bName berhasil dibuat di GitHub!")
+                                    toastController.showProgress("Branch dibuat! Menyegarkan daftar...", 85)
                                     appViewModel.refreshActiveWorkflowTab()
+                                    toastController.showSuccess("Branch $bName berhasil dibuat di GitHub!")
                                 },
                                 onFailure = { err ->
                                     toastController.showError("Gagal membuat branch: ${err.localizedMessage}")
@@ -906,7 +940,7 @@ fun WorkflowReleaseScreen(
             confirmText = "Hapus Branch",
             isDestructive = true,
             onConfirm = {
-                toastController.showInfo("Menghapus branch $targetBranch...", isLoading = true)
+                toastController.showProgress("Menghapus branch $targetBranch...", 40)
                 appViewModel.deleteWorkflowBranch(
                     branchName = targetBranch,
                     onError = { toastController.showError(it) },
@@ -1049,6 +1083,13 @@ private fun UpsertSecretDialog(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Muat File -> Base64 (maks 48 KB)", fontSize = 11.sp)
                 }
+
+                if (isSaving) {
+                    InlineLinearProgressBar(
+                        stageLabel = "Mengenkripsi SealedBox & menyimpan secret...",
+                        percent = 65
+                    )
+                }
             }
         },
         confirmButton = {
@@ -1064,11 +1105,7 @@ private fun UpsertSecretDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
                 modifier = Modifier.testTag("save_secret_confirm_btn")
             ) {
-                if (isSaving) {
-                    CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                } else {
-                    Text("Enkripsi & Simpan")
-                }
+                Text(if (isSaving) "Menyimpan (65%)..." else "Enkripsi & Simpan")
             }
         },
         dismissButton = {
@@ -1099,20 +1136,25 @@ private fun WorkflowRunDetailDialog(
 
     var logsText by remember { mutableStateOf("") }
     var isLoadingLogs by remember { mutableStateOf(true) }
+    var logLoadPercent by remember { mutableIntStateOf(15) }
     var artifacts by remember { mutableStateOf<List<WorkflowArtifact>>(emptyList()) }
     var logSearch by remember { mutableStateOf("") }
     var downloadingArtifactId by remember { mutableStateOf<Long?>(null) }
     var extractingArtifactId by remember { mutableStateOf<Long?>(null) }
+    var artifactProgress by remember { mutableStateOf(OperationProgressState()) }
 
     LaunchedEffect(run.id) {
         isLoadingLogs = true
+        logLoadPercent = 20
         repository.getWorkflowLogs(owner, repoName, run.id).fold(
             onSuccess = { logsText = it },
             onFailure = { logsText = "Gagal mengambil log build: ${it.localizedMessage}" }
         )
+        logLoadPercent = 70
         repository.getWorkflowArtifacts(owner, repoName, run.id).onSuccess {
             artifacts = it
         }
+        logLoadPercent = 100
         isLoadingLogs = false
     }
 
@@ -1155,6 +1197,10 @@ private fun WorkflowRunDetailDialog(
                 if (artifacts.isNotEmpty()) {
                     Text("Artifak Build (${artifacts.size})", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.dark)
                     Spacer(modifier = Modifier.height(4.dp))
+                    OperationProgressCard(
+                        progress = artifactProgress,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
                     artifacts.forEach { art ->
                         val anyBusy = downloadingArtifactId != null || extractingArtifactId != null
                         Surface(
@@ -1180,13 +1226,31 @@ private fun WorkflowRunDetailDialog(
                                     Button(
                                         onClick = {
                                             extractingArtifactId = art.id
+                                            artifactProgress = OperationProgressState(true, "Mengunduh ${art.name}...", 4)
+                                            toastController.showProgress("Mengunduh ${art.name}...", 4)
                                             scope.launch {
-                                                toastController.showInfo("Mengunduh & mengekstrak ${art.name}...", isLoading = true)
-                                                repository.downloadAndExtractArtifactToCache(owner, repoName, art).fold(
+                                                repository.downloadAndExtractArtifactToCache(
+                                                    owner = owner,
+                                                    repo = repoName,
+                                                    artifact = art,
+                                                    onProgress = { s, p, d ->
+                                                        val mapped = (p * 0.85).toInt().coerceIn(4, 85)
+                                                        scope.launch {
+                                                            artifactProgress = OperationProgressState(true, s, mapped, d)
+                                                            toastController.showProgress(s, mapped, d)
+                                                        }
+                                                    }
+                                                ).fold(
                                                     onSuccess = { files ->
                                                         var pubCount = 0
                                                         withContext(Dispatchers.IO) {
-                                                            files.forEach { ef ->
+                                                            val totalFiles = files.size.coerceAtLeast(1)
+                                                            files.forEachIndexed { idx, ef ->
+                                                                val pct = ProgressMath.fractionPercent(idx + 1, totalFiles, 86, 99)
+                                                                scope.launch {
+                                                                    artifactProgress = OperationProgressState(true, "Menyimpan ${ef.name}...", pct, ef.relativePath)
+                                                                    toastController.showProgress("Menyimpan ${ef.name}...", pct, ef.relativePath)
+                                                                }
                                                                 val f = File(ef.localCachePath)
                                                                 if (f.exists()) {
                                                                     repository.saveFileBytesToInternalDownloads(
@@ -1204,6 +1268,7 @@ private fun WorkflowRunDetailDialog(
                                                             }
                                                         }
                                                         extractingArtifactId = null
+                                                        artifactProgress = OperationProgressState()
                                                         val msg = if (pubCount > 0) {
                                                             "${art.name} diekstrak (${files.size} berkas) ke Download/ HP & Downloads!"
                                                         } else {
@@ -1214,6 +1279,7 @@ private fun WorkflowRunDetailDialog(
                                                     },
                                                     onFailure = { err ->
                                                         extractingArtifactId = null
+                                                        artifactProgress = OperationProgressState()
                                                         toastController.showError("Gagal ekstrak artifak: ${err.localizedMessage}")
                                                     }
                                                 )
@@ -1226,7 +1292,7 @@ private fun WorkflowRunDetailDialog(
                                         modifier = Modifier.weight(1f).height(34.dp)
                                     ) {
                                         if (extractingArtifactId == art.id) {
-                                            CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                            Text("Ekstrak ${artifactProgress.percent}%", fontSize = 10.sp, maxLines = 1, softWrap = false)
                                         } else {
                                             Text("Unduh & Ekstrak (Unzip)", fontSize = 10.sp, maxLines = 1, softWrap = false)
                                         }
@@ -1235,9 +1301,21 @@ private fun WorkflowRunDetailDialog(
                                     OutlinedButton(
                                         onClick = {
                                             downloadingArtifactId = art.id
+                                            artifactProgress = OperationProgressState(true, "Mengunduh ${art.name}.zip...", 4)
+                                            toastController.showProgress("Mengunduh ${art.name}.zip...", 4)
                                             scope.launch {
-                                                toastController.showInfo("Mengunduh ${art.name}.zip utuh...", isLoading = true)
-                                                repository.downloadArtifactToInternalStorage(owner, repoName, art, run.id).fold(
+                                                repository.downloadArtifactToInternalStorage(
+                                                    owner = owner,
+                                                    repo = repoName,
+                                                    artifact = art,
+                                                    runId = run.id,
+                                                    onProgress = { s, p, d ->
+                                                        scope.launch {
+                                                            artifactProgress = OperationProgressState(true, s, p, d)
+                                                            toastController.showProgress(s, p, d)
+                                                        }
+                                                    }
+                                                ).fold(
                                                     onSuccess = { rec ->
                                                         var savedPub = false
                                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1249,6 +1327,7 @@ private fun WorkflowRunDetailDialog(
                                                             ).isSuccess
                                                         }
                                                         downloadingArtifactId = null
+                                                        artifactProgress = OperationProgressState()
                                                         toastController.showSuccess(
                                                             if (savedPub) "${rec.fileName} (utuh) tersimpan di Download/ HP & Downloads!"
                                                             else "${rec.fileName} tersimpan di Downloads!"
@@ -1257,6 +1336,7 @@ private fun WorkflowRunDetailDialog(
                                                     },
                                                     onFailure = { err ->
                                                         downloadingArtifactId = null
+                                                        artifactProgress = OperationProgressState()
                                                         toastController.showError("Gagal unduh artifak: ${err.localizedMessage}")
                                                     }
                                                 )
@@ -1268,7 +1348,7 @@ private fun WorkflowRunDetailDialog(
                                         modifier = Modifier.weight(1f).height(34.dp)
                                     ) {
                                         if (downloadingArtifactId == art.id) {
-                                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                            Text("Unduh ${artifactProgress.percent}%", fontSize = 10.sp, color = palette.rose, maxLines = 1, softWrap = false)
                                         } else {
                                             Text("Unduh ZIP (Utuh)", fontSize = 10.sp, color = palette.dark, maxLines = 1, softWrap = false)
                                         }
@@ -1321,7 +1401,12 @@ private fun WorkflowRunDetailDialog(
                         .padding(12.dp)
                 ) {
                     if (isLoadingLogs) {
-                        CircularProgressIndicator(color = palette.accent, modifier = Modifier.align(Alignment.Center))
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            InlineLinearProgressBar(
+                                stageLabel = "Mengunduh log build...",
+                                percent = logLoadPercent
+                            )
+                        }
                     } else {
                         Text(
                             text = filteredLogText,

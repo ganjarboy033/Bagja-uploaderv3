@@ -43,6 +43,8 @@ import coil.compose.AsyncImage
 import com.example.xiyu.data.model.FileEntry
 import com.example.xiyu.ui.components.*
 import com.example.xiyu.ui.theme.*
+import com.example.xiyu.util.ExplorerSortMode
+import com.example.xiyu.util.RepoTreeUtils
 import com.example.xiyu.util.ZipExtractor
 import com.example.xiyu.viewmodel.AppStateViewModel
 import kotlinx.coroutines.Dispatchers
@@ -50,8 +52,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 
 private data class StagingFolderRow(
     val fullPath: String,
@@ -124,10 +124,13 @@ class StagingFilesActivity : ComponentActivity() {
             var currentPath by remember { mutableStateOf(initialPath) }
             var viewMode by remember { mutableStateOf(initialViewMode) }
             var searchQuery by remember { mutableStateOf("") }
-            var categoryFilter by remember { mutableStateOf("ALL") } // ALL, CODE, IMAGE, MEDIA, OTHER
+            var categoryFilter by remember { mutableStateOf("ALL") } // ALL, CODE, IMAGE, MEDIA, OTHER, LARGE
             var selectionFilter by remember { mutableStateOf("ALL") } // ALL, SELECTED, UNSELECTED
+            var sortMode by remember { mutableStateOf(ExplorerSortMode.FOLDER_FIRST) }
             var expandedTreeFolders by remember { mutableStateOf<Set<String>>(emptySet()) }
             var treeInitialized by remember { mutableStateOf(false) }
+            var stagingProgress by remember { mutableStateOf(OperationProgressState()) }
+            var pendingExportFolderPath by remember { mutableStateOf<String?>(null) }
 
             LaunchedEffect(entries) {
                 if (!treeInitialized && entries.isNotEmpty()) {
@@ -158,25 +161,39 @@ class StagingFilesActivity : ComponentActivity() {
                 currentPath = if (currentPath.contains('/')) currentPath.substringBeforeLast('/') else ""
             }
 
-            // Launchers
+            // Launchers with 0–100% deterministic progress
             val exportSingleFileLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.CreateDocument("application/octet-stream")
             ) { uri: Uri? ->
                 val entry = inspectTargetEntry
                 if (uri != null && entry != null) {
                     scope.launch {
+                        val fileName = entry.path.substringAfterLast('/')
+                        stagingProgress = OperationProgressState(true, "Menyiapkan ekspor $fileName...", 15)
+                        toastController.showProgress("Mengekspor $fileName...", 15)
                         val success = withContext(Dispatchers.IO) {
                             try {
                                 val bytes = readEntryBytes(entry)
+                                val total = bytes.size.coerceAtLeast(1)
                                 context.contentResolver.openOutputStream(uri)?.use { os ->
-                                    os.write(bytes)
+                                    var offset = 0
+                                    val chunk = 16 * 1024
+                                    while (offset < bytes.size) {
+                                        val count = minOf(chunk, bytes.size - offset)
+                                        os.write(bytes, offset, count)
+                                        offset += count
+                                        val pct = ProgressMath.fractionPercent(offset, total, 20, 98)
+                                        stagingProgress = OperationProgressState(true, "Menulis $fileName...", pct, ZipExtractor.formatSize(offset.toLong()))
+                                        toastController.showProgress("Mengekspor $fileName...", pct)
+                                    }
                                 } != null
                             } catch (_: Exception) {
                                 false
                             }
                         }
+                        stagingProgress = OperationProgressState()
                         if (success) {
-                            toastController.showSuccess("${entry.path.substringAfterLast('/')} berhasil diexport!")
+                            toastController.showSuccess("$fileName berhasil diexport!")
                         } else {
                             toastController.showError("Gagal export berkas")
                         }
@@ -189,26 +206,71 @@ class StagingFilesActivity : ComponentActivity() {
             ) { uri: Uri? ->
                 if (uri != null) {
                     scope.launch {
-                        val success = withContext(Dispatchers.IO) {
+                        stagingProgress = OperationProgressState(true, "Mengemas semua berkas ke ZIP...", 2)
+                        toastController.showProgress("Mengemas semua berkas ZIP...", 2)
+                        val exportedCount = withContext(Dispatchers.IO) {
                             try {
                                 context.contentResolver.openOutputStream(uri)?.use { os ->
-                                    ZipOutputStream(os).use { zos ->
-                                        entries.forEach { entry ->
-                                            val bytes = readEntryBytes(entry)
-                                            zos.putNextEntry(ZipEntry(entry.path.trimStart('/')))
-                                            zos.write(bytes)
-                                            zos.closeEntry()
+                                    RepoTreeUtils.writeStagingFolderZip(
+                                        entries = entries,
+                                        folderPrefix = "",
+                                        outputStream = os,
+                                        readBytes = { readEntryBytes(it) },
+                                        onProgress = { processed, total, pct, path ->
+                                            val label = "Mengemas ZIP ($processed/$total)..."
+                                            stagingProgress = OperationProgressState(true, label, pct, path)
+                                            toastController.showProgress(label, pct, path)
                                         }
-                                    }
-                                } != null
+                                    )
+                                } ?: -1
                             } catch (_: Exception) {
-                                false
+                                -1
                             }
                         }
-                        if (success) {
-                            toastController.showSuccess("Semua file staging (${entries.size}) berhasil diexport sebagai ZIP!")
+                        stagingProgress = OperationProgressState()
+                        if (exportedCount >= 0) {
+                            toastController.showSuccess("Semua file staging ($exportedCount) berhasil diexport sebagai ZIP!")
                         } else {
                             toastController.showError("Gagal export ZIP staging")
+                        }
+                    }
+                }
+            }
+
+            val exportFolderZipLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("application/zip")
+            ) { uri: Uri? ->
+                val targetFolder = pendingExportFolderPath
+                pendingExportFolderPath = null
+                if (uri != null && !targetFolder.isNullOrBlank()) {
+                    scope.launch {
+                        val folderLabel = targetFolder.substringAfterLast('/')
+                        stagingProgress = OperationProgressState(true, "Mengemas folder $folderLabel.zip...", 2)
+                        toastController.showProgress("Mengemas folder $folderLabel...", 2)
+                        val exportedCount = withContext(Dispatchers.IO) {
+                            try {
+                                context.contentResolver.openOutputStream(uri)?.use { os ->
+                                    RepoTreeUtils.writeStagingFolderZip(
+                                        entries = entries,
+                                        folderPrefix = targetFolder,
+                                        outputStream = os,
+                                        readBytes = { readEntryBytes(it) },
+                                        onProgress = { processed, total, pct, path ->
+                                            val label = "Mengemas $folderLabel ($processed/$total)..."
+                                            stagingProgress = OperationProgressState(true, label, pct, path)
+                                            toastController.showProgress(label, pct, path)
+                                        }
+                                    )
+                                } ?: -1
+                            } catch (_: Exception) {
+                                -1
+                            }
+                        }
+                        stagingProgress = OperationProgressState()
+                        if (exportedCount >= 0) {
+                            toastController.showSuccess("Folder $folderLabel ($exportedCount berkas) berhasil diexport ke ZIP!")
+                        } else {
+                            toastController.showError("Gagal export ZIP folder $folderLabel")
                         }
                     }
                 }
@@ -247,6 +309,7 @@ class StagingFilesActivity : ComponentActivity() {
                         "IMAGE" -> ext in setOf("png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico")
                         "MEDIA" -> ext in setOf("mp4", "mkv", "webm", "mp3", "wav", "ogg", "m4a", "aac")
                         "OTHER" -> ext in setOf("zip", "apk", "jar", "aab", "dex", "so", "bin", "pdf", "ttf", "otf", "woff", "woff2")
+                        "LARGE" -> entry.size >= 1024L * 1024L
                         else -> true
                     }
                     val matchesSelection = when (selectionFilter) {
@@ -259,8 +322,8 @@ class StagingFilesActivity : ComponentActivity() {
                 }
             }
 
-            // Synthesize child folders and direct files for Active Directory view
-            val directoryFolders = remember(entries, currentPath, modifiedPaths, hasActiveFilter) {
+            // Synthesize child folders and direct files for Active Directory view (sorted by sortMode)
+            val directoryFolders = remember(entries, currentPath, modifiedPaths, hasActiveFilter, sortMode) {
                 if (hasActiveFilter) {
                     emptyList()
                 } else {
@@ -278,7 +341,7 @@ class StagingFilesActivity : ComponentActivity() {
                             }
                         }
                     }
-                    grouped.entries.sortedBy { it.key.lowercase() }.map { (folderName, items) ->
+                    val mapped = grouped.entries.map { (folderName, items) ->
                         val fullFolder = if (currentPath.isBlank()) folderName else "$currentPath/$folderName"
                         val selectedCount = items.count { it.isSelected }
                         StagingFolderRow(
@@ -291,19 +354,33 @@ class StagingFilesActivity : ComponentActivity() {
                             hasModified = items.any { it.path in modifiedPaths }
                         )
                     }
+                    when (sortMode) {
+                        ExplorerSortMode.SIZE_DESC -> mapped.sortedWith(compareByDescending<StagingFolderRow> { it.totalBytes }.thenBy { it.name.lowercase() })
+                        ExplorerSortMode.SIZE_ASC -> mapped.sortedWith(compareBy<StagingFolderRow> { it.totalBytes }.thenBy { it.name.lowercase() })
+                        else -> mapped.sortedBy { it.name.lowercase() }
+                    }
                 }
             }
 
-            val directFilesInCurrentDir = remember(matchingEntries, currentPath, viewMode, hasActiveFilter) {
-                if (viewMode == VIEW_MODE_ALL || hasActiveFilter) {
-                    matchingEntries.sortedBy { it.path.lowercase() }
+            val directFilesInCurrentDir = remember(matchingEntries, currentPath, viewMode, hasActiveFilter, sortMode) {
+                val base = if (viewMode == VIEW_MODE_ALL || hasActiveFilter) {
+                    matchingEntries
                 } else {
                     val normCurrent = currentPath.trim('/')
                     matchingEntries.filter { entry ->
                         val clean = entry.path.replace("\\", "/").trimStart('/')
                         val parent = if (clean.contains('/')) clean.substringBeforeLast('/') else ""
                         parent == normCurrent
-                    }.sortedBy { it.path.substringAfterLast('/').lowercase() }
+                    }
+                }
+                when (sortMode) {
+                    ExplorerSortMode.SIZE_DESC -> base.sortedWith(compareByDescending<FileEntry> { it.size }.thenBy { it.path.lowercase() })
+                    ExplorerSortMode.SIZE_ASC -> base.sortedWith(compareBy<FileEntry> { it.size }.thenBy { it.path.lowercase() })
+                    ExplorerSortMode.NAME_ASC -> base.sortedBy { it.path.substringAfterLast('/').lowercase() }
+                    ExplorerSortMode.FOLDER_FIRST -> {
+                        if (viewMode == VIEW_MODE_ALL || hasActiveFilter) base.sortedBy { it.path.lowercase() }
+                        else base.sortedBy { it.path.substringAfterLast('/').lowercase() }
+                    }
                 }
             }
 
@@ -418,39 +495,64 @@ class StagingFilesActivity : ComponentActivity() {
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .horizontalScroll(rememberScrollState())
                                                         .background(barContent.copy(alpha = 0.08f), RoundedCornerShape(8.dp))
                                                         .padding(horizontal = 8.dp, vertical = 4.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                                    verticalAlignment = Alignment.CenterVertically
                                                 ) {
-                                                    TextButton(
-                                                        onClick = { currentPath = "" },
-                                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                                        modifier = Modifier.height(28.dp)
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .horizontalScroll(rememberScrollState()),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                                                     ) {
-                                                        Text(
-                                                            "root",
-                                                            fontSize = 11.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = if (currentPath.isBlank()) palette.accent else barContent
-                                                        )
-                                                    }
-                                                    var accum = ""
-                                                    pathSegments.forEach { seg ->
-                                                        accum = if (accum.isBlank()) seg else "$accum/$seg"
-                                                        val target = accum
-                                                        Text("/", fontSize = 11.sp, color = barContent.copy(alpha = 0.5f))
                                                         TextButton(
-                                                            onClick = { currentPath = target },
+                                                            onClick = { currentPath = "" },
                                                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                                                             modifier = Modifier.height(28.dp)
                                                         ) {
                                                             Text(
-                                                                seg,
+                                                                "root",
                                                                 fontSize = 11.sp,
-                                                                fontWeight = if (currentPath == target) FontWeight.Bold else FontWeight.Normal,
-                                                                color = if (currentPath == target) palette.accent else barContent
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = if (currentPath.isBlank()) palette.accent else barContent
+                                                            )
+                                                        }
+                                                        var accum = ""
+                                                        pathSegments.forEach { seg ->
+                                                            accum = if (accum.isBlank()) seg else "$accum/$seg"
+                                                            val target = accum
+                                                            Text("/", fontSize = 11.sp, color = barContent.copy(alpha = 0.5f))
+                                                            TextButton(
+                                                                onClick = { currentPath = target },
+                                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                                                modifier = Modifier.height(28.dp)
+                                                            ) {
+                                                                Text(
+                                                                    seg,
+                                                                    fontSize = 11.sp,
+                                                                    fontWeight = if (currentPath == target) FontWeight.Bold else FontWeight.Normal,
+                                                                    color = if (currentPath == target) palette.accent else barContent
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    if (currentPath.isNotBlank()) {
+                                                        IconButton(
+                                                            onClick = {
+                                                                pendingExportFolderPath = currentPath
+                                                                val base = currentPath.substringAfterLast('/')
+                                                                exportFolderZipLauncher.launch("$base.zip")
+                                                            },
+                                                            modifier = Modifier
+                                                                .size(28.dp)
+                                                                .testTag("staging_export_active_folder_zip_btn")
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Default.FolderZip,
+                                                                contentDescription = "Ekspor Folder Ini sebagai ZIP",
+                                                                tint = palette.accent,
+                                                                modifier = Modifier.size(16.dp)
                                                             )
                                                         }
                                                     }
@@ -548,6 +650,11 @@ class StagingFilesActivity : ComponentActivity() {
                                         .padding(horizontal = 14.dp, vertical = 8.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
+                                    OperationProgressCard(
+                                        progress = stagingProgress,
+                                        testTagName = "staging_operation_progress"
+                                    )
+
                                     // View Mode Switcher: Per Direktori | Kerangka Direktori | Semua Berkas
                                     Row(
                                         modifier = Modifier
@@ -621,7 +728,7 @@ class StagingFilesActivity : ComponentActivity() {
                                         }
                                     }
 
-                                    // Category & Selection Filter Chips in compact scrollable row
+                                    // Category, Size, Selection & Sort Filter Chips
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -633,6 +740,7 @@ class StagingFilesActivity : ComponentActivity() {
                                             "CODE" to "Kode/Teks",
                                             "IMAGE" to "Gambar",
                                             "MEDIA" to "Media",
+                                            "LARGE" to "Besar >1MB",
                                             "OTHER" to "Lainnya"
                                         ).forEach { (k, lbl) ->
                                             FilterChip(
@@ -653,6 +761,16 @@ class StagingFilesActivity : ComponentActivity() {
                                                 onClick = { selectionFilter = k },
                                                 label = { Text(lbl, fontSize = 10.sp) },
                                                 shape = RoundedCornerShape(10.dp)
+                                            )
+                                        }
+                                        VerticalDivider(modifier = Modifier.height(28.dp).align(Alignment.CenterVertically))
+                                        ExplorerSortMode.entries.forEach { mode ->
+                                            FilterChip(
+                                                selected = sortMode == mode,
+                                                onClick = { sortMode = mode },
+                                                label = { Text(mode.label, fontSize = 10.sp) },
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.testTag("staging_sort_${mode.key}")
                                             )
                                         }
                                     }
@@ -786,6 +904,22 @@ class StagingFilesActivity : ComponentActivity() {
                                                                         )
                                                                         ThinHighlightText("${node.selectedCount}/${node.fileCount} file · ${ZipExtractor.formatSize(node.totalBytes)}")
                                                                     }
+                                                                    IconButton(
+                                                                        onClick = {
+                                                                            pendingExportFolderPath = node.fullPath
+                                                                            exportFolderZipLauncher.launch("${node.name}.zip")
+                                                                        },
+                                                                        modifier = Modifier
+                                                                            .size(30.dp)
+                                                                            .testTag("staging_tree_folder_zip_${node.name}")
+                                                                    ) {
+                                                                        Icon(
+                                                                            Icons.Default.FolderZip,
+                                                                            contentDescription = "Ekspor Folder sebagai ZIP",
+                                                                            tint = palette.rose,
+                                                                            modifier = Modifier.size(16.dp)
+                                                                        )
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -917,6 +1051,16 @@ class StagingFilesActivity : ComponentActivity() {
                                                                         Icon(Icons.Default.MoreVert, contentDescription = "Menu Folder", tint = palette.dark, modifier = Modifier.size(18.dp))
                                                                     }
                                                                     DropdownMenu(expanded = fMenu, onDismissRequest = { fMenu = false }) {
+                                                                        DropdownMenuItem(
+                                                                            text = { Text("Ekspor Folder sebagai ZIP", fontWeight = FontWeight.SemiBold) },
+                                                                            leadingIcon = { Icon(Icons.Default.FolderZip, null, tint = palette.rose) },
+                                                                            onClick = {
+                                                                                fMenu = false
+                                                                                pendingExportFolderPath = folder.fullPath
+                                                                                exportFolderZipLauncher.launch("${folder.name}.zip")
+                                                                            },
+                                                                            modifier = Modifier.testTag("staging_folder_zip_${folder.name}")
+                                                                        )
                                                                         DropdownMenuItem(
                                                                             text = { Text("Buka Folder") },
                                                                             leadingIcon = { Icon(Icons.Default.FolderOpen, null) },
@@ -1540,6 +1684,11 @@ class StagingFilesActivity : ComponentActivity() {
                                 }
                             )
                         }
+                        ToastHost(
+                            controller = toastController,
+                            modifier = Modifier
+                                .padding(top = 92.dp)
+                        )
                     }
                 }
             }

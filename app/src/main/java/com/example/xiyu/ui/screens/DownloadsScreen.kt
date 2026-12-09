@@ -61,6 +61,7 @@ fun DownloadsScreen(
     var recordPendingExport by remember { mutableStateOf<DownloadRecord?>(null) }
     var busyExtractId by remember { mutableStateOf<Long?>(null) }
     var busyPublicSaveId by remember { mutableStateOf<Long?>(null) }
+    var downloadProgress by remember { mutableStateOf(OperationProgressState()) }
 
     val exportDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
@@ -70,15 +71,37 @@ fun DownloadsScreen(
         if (uri != null && target != null) {
             scope.launch {
                 try {
+                    downloadProgress = OperationProgressState(true, "Mengekspor ${target.fileName}...", 10)
+                    toastController.showProgress("Mengekspor ${target.fileName}...", 10)
                     withContext(Dispatchers.IO) {
                         val src = File(target.localPath)
                         if (!src.exists()) throw IllegalStateException("File internal tidak ditemukan")
+                        val total = src.length().coerceAtLeast(1L)
+                        var copied = 0L
+                        var lastPct = 10
+                        val buf = ByteArray(8192)
                         context.contentResolver.openOutputStream(uri)?.use { out ->
-                            src.inputStream().use { inp -> inp.copyTo(out) }
+                            src.inputStream().use { inp ->
+                                var n: Int
+                                while (inp.read(buf).also { n = it } != -1) {
+                                    out.write(buf, 0, n)
+                                    copied += n
+                                    val pct = ProgressMath.streamDownloadPercent(copied, total, 12, 99)
+                                    if (pct > lastPct) {
+                                        lastPct = pct
+                                        scope.launch {
+                                            downloadProgress = OperationProgressState(true, "Mengekspor ${target.fileName}...", pct)
+                                            toastController.showProgress("Mengekspor ${target.fileName}...", pct)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
+                    downloadProgress = OperationProgressState()
                     toastController.showSuccess("Disimpan ke penyimpanan perangkat: ${target.fileName}")
                 } catch (e: Exception) {
+                    downloadProgress = OperationProgressState()
                     toastController.showError("Gagal mengekspor file: ${e.localizedMessage}")
                 }
             }
@@ -150,6 +173,12 @@ fun DownloadsScreen(
         )
 
         Spacer(modifier = Modifier.height(10.dp))
+
+        OperationProgressCard(
+            progress = downloadProgress,
+            modifier = Modifier.padding(bottom = 8.dp),
+            testTagName = "downloads_operation_progress_card"
+        )
 
         val filteredDownloads = remember(downloads, downloadSearchQuery, downloadTypeFilter) {
             val q = downloadSearchQuery.trim()
@@ -296,13 +325,29 @@ fun DownloadsScreen(
                                         onClick = {
                                             scope.launch {
                                                 busyExtractId = item.id
-                                                toastController.showInfo("Mengekstrak ${item.fileName} ke Downloads & Download/ HP...", isLoading = true)
-                                                appViewModel.repository.extractZipDownloadEntry(item).fold(
+                                                downloadProgress = OperationProgressState(true, "Mengekstrak ${item.fileName}...", 5)
+                                                toastController.showProgress("Mengekstrak ${item.fileName}...", 5)
+                                                appViewModel.repository.extractZipDownloadEntry(
+                                                    downloadRecord = item,
+                                                    onProgress = { s, p ->
+                                                        val mapped = (p * 0.85).toInt().coerceIn(5, 85)
+                                                        scope.launch {
+                                                            downloadProgress = OperationProgressState(true, s, mapped, item.fileName)
+                                                            toastController.showProgress(s, mapped, item.fileName)
+                                                        }
+                                                    }
+                                                ).fold(
                                                     onSuccess = { list ->
                                                         var pubCount = 0
                                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                                             withContext(Dispatchers.IO) {
-                                                                list.forEach { rec ->
+                                                                val totalPub = list.size.coerceAtLeast(1)
+                                                                list.forEachIndexed { idx, rec ->
+                                                                    val pct = ProgressMath.fractionPercent(idx + 1, totalPub, 86, 99)
+                                                                    scope.launch {
+                                                                        downloadProgress = OperationProgressState(true, "Menyimpan ke Download/ HP...", pct, rec.fileName)
+                                                                        toastController.showProgress("Menyimpan ke Download/ HP...", pct, rec.fileName)
+                                                                    }
                                                                     val res = PublicDownloadsHelper.saveFileToPublicDownloads(
                                                                         context = context,
                                                                         sourceFile = File(rec.localPath),
@@ -313,6 +358,7 @@ fun DownloadsScreen(
                                                             }
                                                         }
                                                         busyExtractId = null
+                                                        downloadProgress = OperationProgressState()
                                                         val msg = if (pubCount > 0) {
                                                             "Berhasil ekstrak ${list.size} berkas ke tab Downloads & folder Download/ HP!"
                                                         } else {
@@ -322,6 +368,7 @@ fun DownloadsScreen(
                                                     },
                                                     onFailure = { err ->
                                                         busyExtractId = null
+                                                        downloadProgress = OperationProgressState()
                                                         toastController.showError("Gagal ekstrak: ${err.localizedMessage}")
                                                     }
                                                 )
@@ -336,7 +383,7 @@ fun DownloadsScreen(
                                             .testTag("downloads_extract_zip_btn_${item.id}")
                                     ) {
                                         if (busyExtractId == item.id) {
-                                            CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                            Text("Ekstrak ${downloadProgress.percent}%", fontSize = 10.sp, maxLines = 1, softWrap = false)
                                         } else {
                                             Icon(Icons.Default.Unarchive, null, modifier = Modifier.size(14.dp))
                                             Spacer(modifier = Modifier.width(4.dp))
@@ -349,6 +396,8 @@ fun DownloadsScreen(
                                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                                 scope.launch {
                                                     busyPublicSaveId = item.id
+                                                    downloadProgress = OperationProgressState(true, "Menyimpan ${item.fileName} ke Download/ HP...", 30)
+                                                    toastController.showProgress("Menyimpan ${item.fileName} ke Download/ HP...", 30)
                                                     PublicDownloadsHelper.saveFileToPublicDownloads(
                                                         context = context,
                                                         sourceFile = File(item.localPath),
@@ -357,10 +406,12 @@ fun DownloadsScreen(
                                                     ).fold(
                                                         onSuccess = { pubPath ->
                                                             busyPublicSaveId = null
+                                                            downloadProgress = OperationProgressState()
                                                             toastController.showSuccess("ZIP utuh disimpan ke $pubPath!")
                                                         },
                                                         onFailure = { err ->
                                                             busyPublicSaveId = null
+                                                            downloadProgress = OperationProgressState()
                                                             toastController.showError("Gagal simpan ZIP: ${err.localizedMessage}")
                                                         }
                                                     )
@@ -378,7 +429,7 @@ fun DownloadsScreen(
                                             .testTag("downloads_save_zip_btn_${item.id}")
                                     ) {
                                         if (busyPublicSaveId == item.id) {
-                                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                            Text("Menyimpan ${downloadProgress.percent}%", fontSize = 10.sp, maxLines = 1, softWrap = false)
                                         } else {
                                             Icon(Icons.Default.Download, null, modifier = Modifier.size(14.dp))
                                             Spacer(modifier = Modifier.width(4.dp))
@@ -391,6 +442,8 @@ fun DownloadsScreen(
                                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                                 scope.launch {
                                                     busyPublicSaveId = item.id
+                                                    downloadProgress = OperationProgressState(true, "Menyimpan ${item.fileName} ke HP...", 35)
+                                                    toastController.showProgress("Menyimpan ${item.fileName} ke HP...", 35)
                                                     PublicDownloadsHelper.saveFileToPublicDownloads(
                                                         context = context,
                                                         sourceFile = File(item.localPath),
@@ -398,10 +451,12 @@ fun DownloadsScreen(
                                                     ).fold(
                                                         onSuccess = { pubPath ->
                                                             busyPublicSaveId = null
+                                                            downloadProgress = OperationProgressState()
                                                             toastController.showSuccess("Disimpan langsung ke $pubPath!")
                                                         },
                                                         onFailure = { err ->
                                                             busyPublicSaveId = null
+                                                            downloadProgress = OperationProgressState()
                                                             toastController.showError("Gagal simpan: ${err.localizedMessage}")
                                                         }
                                                     )
@@ -419,7 +474,7 @@ fun DownloadsScreen(
                                             .testTag("downloads_save_public_btn_${item.id}")
                                     ) {
                                         if (busyPublicSaveId == item.id) {
-                                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                            Text("Menyimpan ${downloadProgress.percent}%", fontSize = 10.sp, maxLines = 1, softWrap = false)
                                         } else {
                                             Icon(Icons.Default.Download, null, modifier = Modifier.size(14.dp))
                                             Spacer(modifier = Modifier.width(4.dp))

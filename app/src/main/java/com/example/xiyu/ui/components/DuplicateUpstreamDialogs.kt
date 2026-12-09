@@ -56,6 +56,7 @@ fun DuplicateRepoDialog(
     var isCheckingName by remember { mutableStateOf(false) }
     var isDuplicating by remember { mutableStateOf(false) }
     var progressText by remember { mutableStateOf("") }
+    var dupPercent by remember { mutableIntStateOf(0) }
 
     fun autoSuggestCopyName(sourceBase: String, suffix: String = "-copy") {
         scope.launch {
@@ -175,7 +176,7 @@ fun DuplicateRepoDialog(
                             enabled = !isDuplicating && newRepoName.isNotBlank()
                         ) {
                             if (isCheckingName) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.rose)
+                                Text("...", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.rose)
                             } else {
                                 Icon(Icons.Default.Verified, contentDescription = "Cek Nama", tint = palette.rose)
                             }
@@ -238,20 +239,10 @@ fun DuplicateRepoDialog(
                 }
 
                 if (isDuplicating) {
-                    Surface(
-                        shape = RoundedCornerShape(tokens.smallCornerRadius),
-                        color = palette.palePink.copy(alpha = 0.55f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Text(progressText.ifBlank { "Menggandakan repositori..." }, fontSize = 11.sp, color = palette.dark)
-                        }
-                    }
+                    InlineLinearProgressBar(
+                        stageLabel = progressText.ifBlank { "Menggandakan repositori..." },
+                        percent = dupPercent
+                    )
                 }
             }
         },
@@ -280,6 +271,7 @@ fun DuplicateRepoDialog(
 
                     isDuplicating = true
                     progressText = "Memulai duplikasi..."
+                    dupPercent = 4
                     scope.launch {
                         appViewModel.repository.duplicateRepository(
                             options = DuplicateRepoOptions(
@@ -290,7 +282,13 @@ fun DuplicateRepoDialog(
                                 isPrivate = isPrivate,
                                 copyAllBranches = copyAllBranches
                             ),
-                            onProgress = { progressText = it }
+                            onProgress = { progressText = it },
+                            onProgressPercent = { msg, pct ->
+                                scope.launch {
+                                    progressText = msg
+                                    dupPercent = pct
+                                }
+                            }
                         ).fold(
                             onSuccess = { created ->
                                 isDuplicating = false
@@ -307,7 +305,7 @@ fun DuplicateRepoDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
                 modifier = Modifier.testTag("confirm_duplicate_repo_btn")
             ) {
-                Text(if (isDuplicating) "Menyalin..." else "Gandakan Sekarang")
+                Text(if (isDuplicating) "Menyalin ($dupPercent%)..." else "Gandakan Sekarang")
             }
         },
         dismissButton = {
@@ -342,8 +340,10 @@ fun UpstreamSyncDialog(
 
     var diffResult by remember { mutableStateOf<UpstreamDiffResult?>(null) }
     var isChecking by remember { mutableStateOf(false) }
+    var checkPercent by remember { mutableIntStateOf(0) }
     var isSyncing by remember { mutableStateOf(false) }
     var syncProgress by remember { mutableStateOf("") }
+    var syncPercent by remember { mutableIntStateOf(0) }
 
     fun parseUpstream(): Pair<String, String>? {
         val clean = upstreamInput.trim().removePrefix("https://github.com/").trim('/')
@@ -418,6 +418,7 @@ fun UpstreamSyncDialog(
                             return@OutlinedButton
                         }
                         isChecking = true
+                        checkPercent = 25
                         scope.launch {
                             appViewModel.repository.checkUpstreamDiff(
                                 targetOwner = targetOwner,
@@ -428,10 +429,12 @@ fun UpstreamSyncDialog(
                                 upstreamBranch = upstreamBranch.ifBlank { "main" }
                             ).fold(
                                 onSuccess = { res ->
+                                    checkPercent = 100
                                     diffResult = res
                                     isChecking = false
                                 },
                                 onFailure = { err ->
+                                    checkPercent = 0
                                     isChecking = false
                                     toastController.showError("Gagal cek upstream: ${err.localizedMessage}")
                                 }
@@ -442,14 +445,20 @@ fun UpstreamSyncDialog(
                     shape = RoundedCornerShape(tokens.smallCornerRadius),
                     modifier = Modifier.fillMaxWidth().testTag("check_upstream_diff_btn")
                 ) {
-                    if (isChecking) {
-                        CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Spacer(modifier = Modifier.width(6.dp))
-                    } else {
-                        Icon(Icons.Default.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                    }
-                    Text("Cek Pembaruan Upstream", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    Icon(Icons.Default.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isChecking) "Memeriksa Upstream ($checkPercent%)..." else "Cek Pembaruan Upstream",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                if (isChecking) {
+                    InlineLinearProgressBar(
+                        stageLabel = "Membandingkan commit dengan upstream...",
+                        percent = checkPercent
+                    )
                 }
 
                 diffResult?.let { diff ->
@@ -477,20 +486,10 @@ fun UpstreamSyncDialog(
                 }
 
                 if (isSyncing) {
-                    Surface(
-                        shape = RoundedCornerShape(tokens.smallCornerRadius),
-                        color = palette.palePink.copy(alpha = 0.55f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Text(syncProgress.ifBlank { "Menyinkronkan..." }, fontSize = 11.sp, color = palette.dark)
-                        }
-                    }
+                    InlineLinearProgressBar(
+                        stageLabel = syncProgress.ifBlank { "Menyinkronkan..." },
+                        percent = syncPercent
+                    )
                 }
             }
         },
@@ -504,6 +503,7 @@ fun UpstreamSyncDialog(
                     }
                     isSyncing = true
                     syncProgress = "Menyinkronkan dari ${up.first}/${up.second}..."
+                    syncPercent = 5
                     scope.launch {
                         appViewModel.repository.syncFromUpstream(
                             targetOwner = targetOwner,
@@ -512,7 +512,13 @@ fun UpstreamSyncDialog(
                             upstreamOwner = up.first,
                             upstreamRepo = up.second,
                             upstreamBranch = upstreamBranch.ifBlank { "main" },
-                            onProgress = { syncProgress = it }
+                            onProgress = { syncProgress = it },
+                            onProgressPercent = { msg, pct ->
+                                scope.launch {
+                                    syncProgress = msg
+                                    syncPercent = pct
+                                }
+                            }
                         ).fold(
                             onSuccess = { res ->
                                 isSyncing = false
@@ -534,7 +540,7 @@ fun UpstreamSyncDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = palette.dark, contentColor = palette.cream),
                 modifier = Modifier.testTag("confirm_upstream_sync_btn")
             ) {
-                Text(if (isSyncing) "Menyinkronkan..." else "Sinkronkan Sekarang")
+                Text(if (isSyncing) "Sinkronkan ($syncPercent%)..." else "Sinkronkan Sekarang")
             }
         },
         dismissButton = {

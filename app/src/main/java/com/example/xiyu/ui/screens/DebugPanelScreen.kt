@@ -1086,7 +1086,7 @@ fun DebugPanelScreen(
                                     onClick = {
                                         scope.launch {
                                             isTestingPing = true
-                                            toastController.showInfo("Menguji koneksi ke GitHub API...", isLoading = true)
+                                            toastController.showProgress("Menguji koneksi ke GitHub API...", 45)
                                             repository.getRepositories()
                                             isTestingPing = false
                                             toastController.showSuccess("Ping selesai!")

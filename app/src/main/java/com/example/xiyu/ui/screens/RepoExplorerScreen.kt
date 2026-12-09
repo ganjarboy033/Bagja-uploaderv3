@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.util.Base64
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -35,9 +37,15 @@ import com.example.xiyu.data.model.UserProfile
 import com.example.xiyu.ui.components.*
 import com.example.xiyu.ui.navigation.Screen
 import com.example.xiyu.ui.theme.*
+import com.example.xiyu.util.ExplorerCategoryFilter
+import com.example.xiyu.util.ExplorerSortMode
+import com.example.xiyu.util.RepoTreeUtils
 import com.example.xiyu.util.ZipExtractor
 import com.example.xiyu.viewmodel.AppStateViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -68,9 +76,11 @@ fun RepoExplorerScreen(
     val contents = explorerState.currentContents
     val isLoading = explorerState.isLoading
 
-    // Search & filter state for file list
+    // Search, fast filter & sort state
     var fileSearchQuery by remember { mutableStateOf("") }
-    var fileTypeFilter by remember { mutableStateOf("ALL") }
+    var fileTypeFilter by remember { mutableStateOf(ExplorerCategoryFilter.ALL.key) }
+    var sortMode by remember { mutableStateOf(ExplorerSortMode.FOLDER_FIRST) }
+    var recursiveSearchEnabled by remember { mutableStateOf(true) }
 
     // Dialog States
     var showCreateFileDialog by remember { mutableStateOf(false) }
@@ -83,8 +93,9 @@ fun RepoExplorerScreen(
     var itemToRename by remember { mutableStateOf<RepoContentItem?>(null) }
     var renameNewName by remember { mutableStateOf("") }
 
-    // New feature dialogs
+    // New feature dialogs & ZIP download state
     var isDownloadingZip by remember { mutableStateOf(false) }
+    var pendingSafZipFile by remember { mutableStateOf<File?>(null) }
     var showBranchCompareDialog by remember { mutableStateOf(false) }
     var showGlobalSearchDialog by remember { mutableStateOf(false) }
     var showVercelDeployDialog by remember { mutableStateOf(false) }
@@ -97,13 +108,64 @@ fun RepoExplorerScreen(
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var isScanningRepos by remember { mutableStateOf(false) }
 
+    val safExportZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val src = pendingSafZipFile
+        pendingSafZipFile = null
+        if (uri != null && src != null && src.exists()) {
+            coroutineScope.launch {
+                toastController.showProgress("Menyalin ZIP ke penyimpanan...", 20, src.name)
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            src.inputStream().use { inp -> inp.copyTo(out) }
+                        }
+                        true
+                    }.getOrDefault(false)
+                }
+                if (ok) toastController.showSuccess("ZIP berhasil diekspor ke folder pilihan!")
+                else toastController.showError("Gagal mengekspor ZIP ke folder pilihan.")
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         appViewModel.ensureExplorerInitialized()
     }
 
+    fun triggerFolderZipDownload(folderPath: String) {
+        if (isDownloadingZip || selectedRepo == null) return
+        isDownloadingZip = true
+        toastController.showProgress("Mengemas folder $folderPath...", 4)
+        appViewModel.downloadExplorerFolderAsZip(
+            folderPath = folderPath,
+            onProgress = { stage, pct, detail ->
+                toastController.showProgress(stage, pct, detail)
+            },
+            onError = { msg ->
+                isDownloadingZip = false
+                toastController.showError(msg)
+            },
+            onSuccess = { rec, savedPublic ->
+                isDownloadingZip = false
+                if (savedPublic) {
+                    toastController.showSuccess("Folder ZIP tersimpan di Download & Downloads: ${rec.fileName}")
+                } else {
+                    toastController.showSuccess("Folder ZIP siap (${rec.fileName}) — pilih lokasi simpan")
+                    pendingSafZipFile = File(rec.localPath)
+                    safExportZipLauncher.launch(rec.fileName)
+                }
+            }
+        )
+    }
+
     fun openItemInUniversalEditor(repo: GitHubRepo, item: RepoContentItem) {
         coroutineScope.launch {
-            toastController.showInfo("Mengunduh ${item.name}...", isLoading = true)
+            toastController.showProgress("Mengunduh ${item.name}...", 25, ZipExtractor.formatSize(item.size))
+            appViewModel.updateExplorerOperationProgress(
+                OperationProgressState(true, "Mengunduh ${item.name}...", 35, item.path)
+            )
             repository.getSingleFileContent(
                 owner = repo.fullName.substringBefore('/'),
                 repo = repo.name,
@@ -111,6 +173,7 @@ fun RepoExplorerScreen(
                 branch = selectedBranch
             ).fold(
                 onSuccess = { fullItem ->
+                    toastController.showProgress("Mendekode ${item.name}...", 85)
                     val rawBytes = if (!fullItem.content.isNullOrBlank()) {
                         try {
                             Base64.decode(fullItem.content.replace("\n", ""), Base64.DEFAULT)
@@ -118,10 +181,12 @@ fun RepoExplorerScreen(
                             fullItem.content.toByteArray(Charsets.UTF_8)
                         }
                     } else ByteArray(0)
+                    appViewModel.updateExplorerOperationProgress(OperationProgressState())
                     editingTarget = fullItem to rawBytes
                     toastController.showSuccess("${item.name} siap diinspeksi")
                 },
                 onFailure = { err ->
+                    appViewModel.updateExplorerOperationProgress(OperationProgressState())
                     toastController.showError("Gagal mengambil isi file: ${err.localizedMessage}")
                 }
             )
@@ -154,21 +219,36 @@ fun RepoExplorerScreen(
             }
         }
     ) { innerPadding ->
-        val filteredContents = remember(contents, fileSearchQuery, fileTypeFilter) {
-            val q = fileSearchQuery.trim()
-            val codeExts = setOf("kt", "java", "ts", "tsx", "js", "jsx", "py", "json", "yml", "yaml", "xml", "gradle", "kts", "md", "html", "css", "sh")
-            contents.filter { item ->
-                val isDir = item.type == "dir"
-                val ext = item.name.substringAfterLast('.', "").lowercase()
-                val matchesType = when (fileTypeFilter) {
-                    "DIR" -> isDir
-                    "FILE" -> !isDir
-                    "CODE" -> !isDir && (codeExts.contains(ext) || item.name.startsWith("."))
-                    else -> true
-                }
-                val matchesQuery = q.isEmpty() || item.name.contains(q, ignoreCase = true) || item.path.contains(q, ignoreCase = true)
-                matchesType && matchesQuery
+        val folderSizes = explorerState.currentFolderSizes
+        val treeNodes = explorerState.currentTreeNodes
+        val useRecursiveTree = recursiveSearchEnabled &&
+            treeNodes.isNotEmpty() &&
+            (fileSearchQuery.isNotBlank() ||
+                fileTypeFilter != ExplorerCategoryFilter.ALL.key ||
+                sortMode != ExplorerSortMode.FOLDER_FIRST)
+
+        val filteredContents = remember(
+            contents,
+            treeNodes,
+            currentPath,
+            fileSearchQuery,
+            fileTypeFilter,
+            sortMode,
+            folderSizes,
+            useRecursiveTree
+        ) {
+            val baseItems = if (useRecursiveTree) {
+                RepoTreeUtils.collectRecursiveItemsUnderPrefix(treeNodes, currentPath)
+            } else {
+                contents
             }
+            RepoTreeUtils.filterAndSortItems(
+                items = baseItems,
+                query = fileSearchQuery,
+                categoryKey = fileTypeFilter,
+                sortMode = sortMode,
+                folderSizes = folderSizes
+            )
         }
 
         LazyColumn(
@@ -193,7 +273,7 @@ fun RepoExplorerScreen(
                             fontWeight = FontWeight.Bold,
                             color = palette.dark
                         )
-                        ThinHighlightText("100% tanpa filter · Branch & Compare", color = palette.textMuted)
+                        ThinHighlightText("100% tanpa filter · Ukuran Asli & Folder ZIP", color = palette.textMuted)
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -203,15 +283,24 @@ fun RepoExplorerScreen(
                                 onClick = {
                                     if (!isDownloadingZip) {
                                         isDownloadingZip = true
-                                        toastController.showInfo("Mengunduh Source ZIP (${selectedBranch})...", isLoading = true)
+                                        toastController.showProgress("Menyiapkan Source ZIP ($selectedBranch)...", 5)
                                         appViewModel.downloadExplorerSourceZip(
+                                            onProgress = { stage, pct, detail ->
+                                                toastController.showProgress(stage, pct, detail)
+                                            },
                                             onError = { msg ->
                                                 isDownloadingZip = false
                                                 toastController.showError(msg)
                                             },
-                                            onSuccess = { rec ->
+                                            onSuccess = { rec, savedPublic ->
                                                 isDownloadingZip = false
-                                                toastController.showSuccess("Source ZIP tersimpan: ${rec.fileName}")
+                                                if (savedPublic) {
+                                                    toastController.showSuccess("Source ZIP tersimpan: ${rec.fileName}")
+                                                } else {
+                                                    toastController.showSuccess("Source ZIP siap — pilih lokasi simpan")
+                                                    pendingSafZipFile = File(rec.localPath)
+                                                    safExportZipLauncher.launch(rec.fileName)
+                                                }
                                             }
                                         )
                                     }
@@ -221,16 +310,12 @@ fun RepoExplorerScreen(
                                     .size(36.dp)
                                     .testTag("download_source_zip_btn")
                             ) {
-                                if (isDownloadingZip) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.rose)
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.DownloadForOffline,
-                                        contentDescription = "Unduh Source ZIP",
-                                        tint = palette.rose,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Default.DownloadForOffline,
+                                    contentDescription = "Unduh Source ZIP",
+                                    tint = if (isDownloadingZip) palette.textMuted else palette.rose,
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
                         }
 
@@ -238,6 +323,7 @@ fun RepoExplorerScreen(
                             isRefreshing = isLoading,
                             contentDescription = "Refresh Repositori & Folder",
                             onClick = {
+                                toastController.showProgress("Memperbarui daftar repositori...", 30)
                                 appViewModel.refreshExplorerRepos(resetPath = false) { err ->
                                     if (err != null) toastController.showError(err)
                                     else toastController.showSuccess("Daftar repositori & folder diperbarui")
@@ -251,7 +337,7 @@ fun RepoExplorerScreen(
                         // Mulai Ulang Files (reset cache & reload active user workspace)
                         IconButton(
                             onClick = {
-                                toastController.showInfo("Memuat ulang workspace Files...", isLoading = true)
+                                toastController.showProgress("Memuat ulang workspace Files...", 20)
                                 appViewModel.resetExplorerWorkspace { err ->
                                     if (err != null) toastController.showError(err)
                                     else toastController.showSuccess("Files di-reset ke akun aktif!")
@@ -304,6 +390,14 @@ fun RepoExplorerScreen(
                 }
             }
 
+            // Deterministic 0–100% Inline Operation Progress Card
+            item(key = "explorer_operation_progress_item") {
+                OperationProgressCard(
+                    progress = explorerState.operationProgress,
+                    testTagName = "explorer_operation_progress"
+                )
+            }
+
             // Searchable Repo Selector Dropdown + Scan Ulang Repo button
             item(key = "explorer_repo_selector") {
                 Row(
@@ -332,7 +426,10 @@ fun RepoExplorerScreen(
                     OutlinedIconButton(
                         onClick = {
                             isScanningRepos = true
-                            appViewModel.rescanAllRepositories { err ->
+                            toastController.showProgress("Memindai ulang repositori...", 15)
+                            appViewModel.rescanAllRepositories(
+                                onProgress = { s, p -> toastController.showProgress(s, p) }
+                            ) { err ->
                                 isScanningRepos = false
                                 if (err == null) toastController.showSuccess("Daftar repo berhasil dipindai ulang!")
                                 else toastController.showError(err)
@@ -344,11 +441,11 @@ fun RepoExplorerScreen(
                             .size(44.dp)
                             .testTag("explorer_rescan_repos_btn")
                     ) {
-                        if (isScanningRepos) {
-                            CircularProgressIndicator(color = palette.rose, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Default.ManageSearch, contentDescription = "Scan Ulang Repo", tint = palette.rose)
-                        }
+                        Icon(
+                            Icons.Default.ManageSearch,
+                            contentDescription = "Scan Ulang Repo",
+                            tint = if (isScanningRepos) palette.textMuted else palette.rose
+                        )
                     }
                 }
             }
@@ -460,84 +557,123 @@ fun RepoExplorerScreen(
                 }
             }
 
-            // Breadcrumbs Bar with Per-Folder Manual Refresh Button
+            // Breadcrumbs Bar with Active Folder Original Size, Folder ZIP Download & Manual Refresh
             item(key = "explorer_breadcrumbs") {
+                val activeDirStats = folderSizes[currentPath]
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = palette.cardBg,
                     border = androidx.compose.foundation.BorderStroke(0.5.dp, palette.border),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Home,
-                            contentDescription = "Root",
-                            tint = palette.dark,
-                            modifier = Modifier
-                                .size(18.dp)
-                                .clickable { appViewModel.openExplorerPath("") }
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(text = "/", color = palette.rose, fontWeight = FontWeight.Bold)
-                        Spacer(modifier = Modifier.width(6.dp))
-
-                        val pathSegments = currentPath.split("/").filter { it.isNotBlank() }
                         Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .horizontalScroll(rememberScrollState()),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (pathSegments.isEmpty()) {
-                                ThinHighlightText("(root folder)", color = palette.textMuted)
-                            } else {
-                                pathSegments.forEachIndexed { index, seg ->
-                                    val segPath = pathSegments.take(index + 1).joinToString("/")
-                                    Text(
-                                        text = seg,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.dark,
-                                        modifier = Modifier.clickable { appViewModel.openExplorerPath(segPath) }
-                                    )
-                                    if (index < pathSegments.size - 1) {
-                                        Text(text = " / ", fontSize = 12.sp, color = palette.rose)
+                            Icon(
+                                imageVector = Icons.Default.Home,
+                                contentDescription = "Root",
+                                tint = palette.dark,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clickable { appViewModel.openExplorerPath("") }
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(text = "/", color = palette.rose, fontWeight = FontWeight.Bold)
+                            Spacer(modifier = Modifier.width(6.dp))
+
+                            val pathSegments = currentPath.split("/").filter { it.isNotBlank() }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (pathSegments.isEmpty()) {
+                                    ThinHighlightText("(root folder)", color = palette.textMuted)
+                                } else {
+                                    pathSegments.forEachIndexed { index, seg ->
+                                        val segPath = pathSegments.take(index + 1).joinToString("/")
+                                        Text(
+                                            text = seg,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.dark,
+                                            modifier = Modifier.clickable { appViewModel.openExplorerPath(segPath) }
+                                        )
+                                        if (index < pathSegments.size - 1) {
+                                            Text(text = " / ", fontSize = 12.sp, color = palette.rose)
+                                        }
                                     }
                                 }
                             }
+
+                            if (currentPath.isNotBlank()) {
+                                IconButton(
+                                    onClick = { triggerFolderZipDownload(currentPath) },
+                                    enabled = !isDownloadingZip,
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .testTag("explorer_download_active_folder_zip_btn")
+                                ) {
+                                    Icon(
+                                        Icons.Default.FolderZip,
+                                        contentDescription = "Unduh Folder Ini sebagai ZIP",
+                                        tint = palette.rose,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        val parent = currentPath.substringBeforeLast('/', "")
+                                        appViewModel.openExplorerPath(parent)
+                                    },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Default.ArrowUpward, contentDescription = "Naik Folder", tint = palette.dark, modifier = Modifier.size(16.dp))
+                                }
+                            }
+
+                            RefreshIconButton(
+                                isRefreshing = isLoading,
+                                contentDescription = "Refresh Folder Aktif",
+                                iconSize = 16.dp,
+                                onClick = {
+                                    appViewModel.refreshCurrentExplorerFolder { err ->
+                                        if (err != null) toastController.showError(err)
+                                        else toastController.showSuccess("Isi folder & ukuran asli diperbarui")
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .testTag("refresh_active_folder_btn")
+                            )
                         }
 
-                        if (currentPath.isNotBlank()) {
-                            IconButton(
-                                onClick = {
-                                    val parent = currentPath.substringBeforeLast('/', "")
-                                    appViewModel.openExplorerPath(parent)
-                                },
-                                modifier = Modifier.size(30.dp)
-                            ) {
-                                Icon(Icons.Default.ArrowUpward, contentDescription = "Naik Folder", tint = palette.dark, modifier = Modifier.size(16.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("explorer_active_folder_size_badge"),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val summaryText = when {
+                                activeDirStats != null -> "Ukuran asli direktori: ${activeDirStats.fileCount} berkas · ${ZipExtractor.formatSize(activeDirStats.totalBytes)}"
+                                explorerState.isLoadingTreeIndex -> "Menghitung ukuran asli seluruh subfolder..."
+                                else -> "${contents.size} item di direktori aktif"
+                            }
+                            ThinHighlightText(summaryText, fontSize = 10.sp, color = palette.textMuted)
+                            if (useRecursiveTree) {
+                                ThinHighlightBadge("Rekursif: ${filteredContents.size} hasil", badgeColor = palette.rose)
                             }
                         }
-
-                        RefreshIconButton(
-                            isRefreshing = isLoading,
-                            contentDescription = "Refresh Folder Aktif",
-                            iconSize = 16.dp,
-                            onClick = {
-                                appViewModel.refreshCurrentExplorerFolder { err ->
-                                    if (err != null) toastController.showError(err)
-                                    else toastController.showSuccess("Isi folder diperbarui")
-                                }
-                            },
-                            modifier = Modifier
-                                .size(32.dp)
-                                .testTag("refresh_active_folder_btn")
-                        )
                     }
                 }
             }
@@ -576,35 +712,95 @@ fun RepoExplorerScreen(
                 }
             }
 
-            // Search & Category Chips for Files/Folders
+            // Search, Category Filter Chips, Recursive Subfolder Toggle & Sort Chips
             item(key = "explorer_search_filter") {
-                ListSearchAndFilterBar(
-                    searchQuery = fileSearchQuery,
-                    onSearchQueryChange = { fileSearchQuery = it },
-                    searchPlaceholder = "🔍 Cari file atau folder di direktori ini...",
-                    filterOptions = listOf(
-                        "ALL" to "Semua (${contents.size})",
-                        "DIR" to "Folder",
-                        "FILE" to "Berkas",
-                        "CODE" to "Kode & Config"
-                    ),
-                    selectedFilterKey = fileTypeFilter,
-                    onSelectFilterKey = { fileTypeFilter = it },
-                    searchTestTag = "explorer_file_search_input"
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ListSearchAndFilterBar(
+                        searchQuery = fileSearchQuery,
+                        onSearchQueryChange = { fileSearchQuery = it },
+                        searchPlaceholder = if (recursiveSearchEnabled) {
+                            "🔍 Cari cepat di folder & seluruh subfolder..."
+                        } else {
+                            "🔍 Cari file atau folder di direktori ini..."
+                        },
+                        filterOptions = ExplorerCategoryFilter.entries.map { cat ->
+                            val lbl = if (cat == ExplorerCategoryFilter.ALL) "Semua (${contents.size})" else cat.label
+                            cat.key to lbl
+                        },
+                        selectedFilterKey = fileTypeFilter,
+                        onSelectFilterKey = { fileTypeFilter = it },
+                        searchTestTag = "explorer_file_search_input"
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = recursiveSearchEnabled,
+                            onClick = { recursiveSearchEnabled = !recursiveSearchEnabled },
+                            label = {
+                                Text(
+                                    text = "Subfolder Rekursif",
+                                    fontSize = 11.sp,
+                                    fontWeight = if (recursiveSearchEnabled) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.AccountTree,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = palette.rose,
+                                selectedLabelColor = palette.cream,
+                                selectedLeadingIconColor = palette.cream
+                            ),
+                            shape = RoundedCornerShape(tokens.smallCornerRadius),
+                            modifier = Modifier.testTag("explorer_recursive_toggle_chip")
+                        )
+
+                        ExplorerSortMode.entries.forEach { mode ->
+                            val selected = sortMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { sortMode = mode },
+                                label = {
+                                    Text(
+                                        text = mode.label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = palette.dark,
+                                    selectedLabelColor = palette.cream
+                                ),
+                                shape = RoundedCornerShape(tokens.smallCornerRadius),
+                                modifier = Modifier.testTag("explorer_sort_${mode.key}")
+                            )
+                        }
+                    }
+                }
             }
 
             // File & Folder List (flowing natively inside unified LazyColumn)
             if (isLoading && contents.isEmpty()) {
                 item(key = "explorer_loading") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 48.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator(color = palette.dark)
-                    }
+                    InlineLinearProgressBar(
+                        stageLabel = explorerState.operationProgress.stageLabel.ifBlank { "Memuat isi direktori..." },
+                        percent = explorerState.operationProgress.percent.takeIf { explorerState.operationProgress.isActive } ?: 35,
+                        modifier = Modifier.padding(vertical = 24.dp)
+                    )
                 }
             } else if (filteredContents.isEmpty()) {
                 item(key = "explorer_empty") {
@@ -638,6 +834,8 @@ fun RepoExplorerScreen(
                 items(filteredContents, key = { it.path }) { item ->
                         val isDir = item.type == "dir"
                         val isSelected = selectedItemPaths.contains(item.path)
+                        val dirStats = if (isDir) folderSizes[item.path] else null
+                        val relDisplayPath = if (currentPath.isBlank()) item.path else item.path.removePrefix("$currentPath/")
 
                         Surface(
                             onClick = {
@@ -647,6 +845,7 @@ fun RepoExplorerScreen(
                                         else selectedItemPaths.add(item.path)
                                     }
                                 } else if (isDir) {
+                                    fileSearchQuery = ""
                                     appViewModel.openExplorerPath(item.path)
                                 } else {
                                     selectedRepo?.let { openItemInUniversalEditor(it, item) }
@@ -690,9 +889,19 @@ fun RepoExplorerScreen(
                                         fontWeight = if (isDir) FontWeight.Bold else FontWeight.Medium,
                                         color = palette.dark
                                     )
+                                    val subLine = if (isDir) {
+                                        val sizeLabel = when {
+                                            dirStats != null -> "${dirStats.fileCount} berkas · ${ZipExtractor.formatSize(dirStats.totalBytes)}"
+                                            explorerState.isLoadingTreeIndex -> "Menghitung ukuran asli..."
+                                            else -> "Direktori kosong"
+                                        }
+                                        if (useRecursiveTree && relDisplayPath != item.name) "$relDisplayPath · $sizeLabel" else sizeLabel
+                                    } else {
+                                        val sizeStr = "${ZipExtractor.formatSize(item.size)} · SHA: ${item.sha.take(7)}"
+                                        if (useRecursiveTree && relDisplayPath != item.name) "$relDisplayPath · $sizeStr" else sizeStr
+                                    }
                                     ThinHighlightText(
-                                        text = if (isDir) "Direktori · Tap untuk membuka"
-                                        else "${ZipExtractor.formatSize(item.size)} · SHA: ${item.sha.take(7)}",
+                                        text = subLine,
                                         color = palette.textMuted
                                     )
                                 }
@@ -735,6 +944,17 @@ fun RepoExplorerScreen(
                                         expanded = itemMenuExpanded,
                                         onDismissRequest = { itemMenuExpanded = false }
                                     ) {
+                                        if (isDir) {
+                                            DropdownMenuItem(
+                                                text = { Text("Unduh Folder sebagai ZIP", fontWeight = FontWeight.SemiBold) },
+                                                leadingIcon = { Icon(Icons.Default.FolderZip, contentDescription = null, tint = palette.rose) },
+                                                onClick = {
+                                                    itemMenuExpanded = false
+                                                    triggerFolderZipDownload(item.path)
+                                                },
+                                                modifier = Modifier.testTag("explorer_folder_zip_${item.name}")
+                                            )
+                                        }
                                         if (isWorkflowYaml) {
                                             DropdownMenuItem(
                                                 text = { Text("Run Workflow Ini", fontWeight = FontWeight.Bold) },
@@ -763,7 +983,7 @@ fun RepoExplorerScreen(
                                                     itemMenuExpanded = false
                                                     selectedRepo?.let { repo ->
                                                         coroutineScope.launch {
-                                                            toastController.showInfo("Menyimpan ${item.name} ke Downloads...", isLoading = true)
+                                                            toastController.showProgress("Mengunduh ${item.name}...", 25)
                                                             repository.getSingleFileContent(
                                                                 owner = repo.fullName.substringBefore('/'),
                                                                 repo = repo.name,
@@ -771,6 +991,7 @@ fun RepoExplorerScreen(
                                                                 branch = selectedBranch
                                                             ).fold(
                                                                 onSuccess = { fullItem ->
+                                                                    toastController.showProgress("Menyimpan ${item.name} ke Downloads...", 75)
                                                                     val rawBytes = if (!fullItem.content.isNullOrBlank()) {
                                                                         try {
                                                                             Base64.decode(fullItem.content.replace("\n", ""), Base64.DEFAULT)
@@ -959,10 +1180,14 @@ fun RepoExplorerScreen(
                     Button(
                         onClick = {
                             isComparing = true
+                            toastController.showProgress("Membandingkan $baseBranch...$headBranch...", 35)
                             val owner = selectedRepo.fullName.substringBefore('/')
                             coroutineScope.launch {
                                 repository.compareBranches(owner, selectedRepo.name, baseBranch, headBranch).fold(
-                                    onSuccess = { res -> compareResult = res },
+                                    onSuccess = { res ->
+                                        compareResult = res
+                                        toastController.showProgress("Diff selesai!", 100)
+                                    },
                                     onFailure = { err -> toastController.showError("Compare gagal: ${err.localizedMessage}") }
                                 )
                                 isComparing = false
@@ -973,11 +1198,14 @@ fun RepoExplorerScreen(
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        if (isComparing) {
-                            CircularProgressIndicator(color = palette.cream, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        } else {
-                            Text("Bandingkan $baseBranch...$headBranch", fontSize = 12.sp)
-                        }
+                        Text(
+                            if (isComparing) "Membandingkan $baseBranch...$headBranch..." else "Bandingkan $baseBranch...$headBranch",
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    if (isComparing) {
+                        InlineLinearProgressBar("Membandingkan commit & diff...", 55)
                     }
 
                     if (baseBranch == headBranch) {
@@ -1115,9 +1343,11 @@ fun RepoExplorerScreen(
                     }
 
                     if (isSearching) {
-                        Box(modifier = Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(modifier = Modifier.size(24.dp), color = palette.dark)
-                        }
+                        InlineLinearProgressBar(
+                            stageLabel = "Mencari kode \"$searchQuery\"...",
+                            percent = 60,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
                     } else if (hasSearched && searchResults.isEmpty()) {
                         ThinHighlightText("Tidak ada berkas yang cocok dengan \"$searchQuery\".", color = palette.textMuted)
                     } else if (searchResults.isNotEmpty()) {
@@ -1279,7 +1509,8 @@ fun RepoExplorerScreen(
                         val encoded = Base64.encodeToString(newFileContent.toByteArray(), Base64.NO_WRAP)
                         showCreateFileDialog = false
                         coroutineScope.launch {
-                            toastController.showInfo("Menyimpan file...", isLoading = true)
+                            toastController.showProgress("Membuat file $path...", 35)
+                            appViewModel.updateExplorerOperationProgress(OperationProgressState(true, "Membuat $path...", 35))
                             selectedRepo?.let { r ->
                                 repository.createOrUpdateFile(
                                     owner = r.fullName.substringBefore('/'),
@@ -1290,10 +1521,13 @@ fun RepoExplorerScreen(
                                     branch = selectedBranch
                                 ).fold(
                                     onSuccess = {
+                                        toastController.showProgress("Memperbarui indeks folder...", 88)
+                                        appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                         toastController.showSuccess("File $path berhasil dibuat!")
                                         appViewModel.refreshCurrentExplorerFolder()
                                     },
                                     onFailure = { err ->
+                                        appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                         toastController.showError("Gagal membuat file: ${err.localizedMessage}")
                                     }
                                 )
@@ -1338,7 +1572,8 @@ fun RepoExplorerScreen(
                         val targetFolder = if (currentPath.isEmpty()) newFolderName.trim() else "$currentPath/${newFolderName.trim()}"
                         showCreateFolderDialog = false
                         coroutineScope.launch {
-                            toastController.showInfo("Membuat folder $targetFolder...", isLoading = true)
+                            toastController.showProgress("Membuat folder $targetFolder...", 40)
+                            appViewModel.updateExplorerOperationProgress(OperationProgressState(true, "Membuat folder $targetFolder...", 40))
                             selectedRepo?.let { r ->
                                 repository.createFolder(
                                     owner = r.fullName.substringBefore('/'),
@@ -1347,10 +1582,12 @@ fun RepoExplorerScreen(
                                     branch = selectedBranch
                                 ).fold(
                                     onSuccess = {
+                                        appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                         toastController.showSuccess("Folder $targetFolder dibuat!")
                                         appViewModel.refreshCurrentExplorerFolder()
                                     },
                                     onFailure = { err ->
+                                        appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                         toastController.showError("Gagal membuat folder: ${err.localizedMessage}")
                                     }
                                 )
@@ -1399,7 +1636,7 @@ fun RepoExplorerScreen(
                 isSavingEditor = true
                 val encoded = Base64.encodeToString(updatedBytes, Base64.NO_WRAP)
                 coroutineScope.launch {
-                    toastController.showInfo("Menyimpan perubahan ke GitHub...", isLoading = true)
+                    toastController.showProgress("Menyimpan ${targetItem.name} ke GitHub...", 45)
                     selectedRepo?.let { r ->
                         repository.createOrUpdateFile(
                             owner = r.fullName.substringBefore('/'),
@@ -1451,7 +1688,8 @@ fun RepoExplorerScreen(
                         val newPath = if (currentPath.isEmpty()) renameNewName.trim() else "$currentPath/${renameNewName.trim()}"
                         itemToRename = null
                         coroutineScope.launch {
-                            toastController.showInfo("Mengubah nama menjadi $newPath...", isLoading = true)
+                            toastController.showProgress("Membaca ${target.name}...", 20)
+                            appViewModel.updateExplorerOperationProgress(OperationProgressState(true, "Rename ${target.name}...", 20))
                             selectedRepo?.let { r ->
                                 repository.getSingleFileContent(
                                     owner = r.fullName.substringBefore('/'),
@@ -1460,6 +1698,8 @@ fun RepoExplorerScreen(
                                     branch = selectedBranch
                                 ).fold(
                                     onSuccess = { fullItem ->
+                                        toastController.showProgress("Menulis path baru $newPath...", 55)
+                                        appViewModel.updateExplorerOperationProgress(OperationProgressState(true, "Menulis $newPath...", 55))
                                         repository.createOrUpdateFile(
                                             owner = r.fullName.substringBefore('/'),
                                             repo = r.name,
@@ -1469,6 +1709,8 @@ fun RepoExplorerScreen(
                                             branch = selectedBranch
                                         ).fold(
                                             onSuccess = {
+                                                toastController.showProgress("Menghapus path lama...", 85)
+                                                appViewModel.updateExplorerOperationProgress(OperationProgressState(true, "Menghapus path lama...", 85))
                                                 repository.deleteFile(
                                                     owner = r.fullName.substringBefore('/'),
                                                     repo = r.name,
@@ -1477,15 +1719,18 @@ fun RepoExplorerScreen(
                                                     commitMessage = "Remove old path ${target.path}",
                                                     branch = selectedBranch
                                                 )
+                                                appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                                 toastController.showSuccess("Item berhasil di-rename!")
                                                 appViewModel.refreshCurrentExplorerFolder()
                                             },
                                             onFailure = { err ->
+                                                appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                                 toastController.showError("Gagal rename: ${err.localizedMessage}")
                                             }
                                         )
                                     },
                                     onFailure = { err ->
+                                        appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                         toastController.showError("Gagal membaca file: ${err.localizedMessage}")
                                     }
                                 )
@@ -1515,7 +1760,8 @@ fun RepoExplorerScreen(
             isDestructive = true,
             onConfirm = {
                 coroutineScope.launch {
-                    toastController.showInfo("Menghapus ${target.name}...", isLoading = true)
+                    toastController.showProgress("Menghapus ${target.name}...", 45)
+                    appViewModel.updateExplorerOperationProgress(OperationProgressState(true, "Menghapus ${target.name}...", 45))
                     selectedRepo?.let { r ->
                         repository.deleteFile(
                             owner = r.fullName.substringBefore('/'),
@@ -1526,10 +1772,12 @@ fun RepoExplorerScreen(
                             branch = selectedBranch
                         ).fold(
                             onSuccess = {
+                                appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                 toastController.showSuccess("File ${target.name} berhasil dihapus!")
                                 appViewModel.refreshCurrentExplorerFolder()
                             },
                             onFailure = { err ->
+                                appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                 toastController.showError("Gagal menghapus file: ${err.localizedMessage}")
                             }
                         )
@@ -1550,19 +1798,27 @@ fun RepoExplorerScreen(
             isDestructive = true,
             onConfirm = {
                 coroutineScope.launch {
-                    toastController.showInfo("Menghapus folder ${targetDir.name} secara atomic...", isLoading = true)
+                    toastController.showProgress("Menghapus folder ${targetDir.name}...", 10)
                     selectedRepo?.let { r ->
                         repository.deleteDirectory(
                             owner = r.fullName.substringBefore('/'),
                             repo = r.name,
                             branch = selectedBranch,
-                            folderPath = targetDir.path
+                            folderPath = targetDir.path,
+                            onProgress = { s, p ->
+                                toastController.showProgress(s, p, targetDir.path)
+                                appViewModel.updateExplorerOperationProgress(
+                                    OperationProgressState(p < 100, s, p, targetDir.path)
+                                )
+                            }
                         ).fold(
                             onSuccess = {
+                                appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                 toastController.showSuccess("Folder ${targetDir.name} dihapus dalam 1 commit!")
                                 appViewModel.refreshCurrentExplorerFolder()
                             },
                             onFailure = { err ->
+                                appViewModel.updateExplorerOperationProgress(OperationProgressState())
                                 toastController.showError("Gagal menghapus folder: ${err.localizedMessage}")
                             }
                         )
@@ -1587,8 +1843,19 @@ fun RepoExplorerScreen(
                 coroutineScope.launch {
                     selectedRepo?.let { r ->
                         var successCount = 0
-                        for (path in toDelete) {
-                            val item = contents.find { it.path == path }
+                        val total = toDelete.size.coerceAtLeast(1)
+                        val sourcePool = if (explorerState.currentTreeNodes.isNotEmpty()) {
+                            RepoTreeUtils.collectRecursiveItemsUnderPrefix(explorerState.currentTreeNodes, currentPath)
+                        } else {
+                            contents
+                        }
+                        toDelete.forEachIndexed { idx, path ->
+                            val item = sourcePool.find { it.path == path } ?: contents.find { it.path == path }
+                            val pct = ProgressMath.fractionPercent(idx, total, 5, 95)
+                            toastController.showProgress("Menghapus ${idx + 1}/$total...", pct, path)
+                            appViewModel.updateExplorerOperationProgress(
+                                OperationProgressState(true, "Menghapus ${idx + 1}/$total...", pct, path)
+                            )
                             if (item != null) {
                                 repository.deleteFile(
                                     owner = r.fullName.substringBefore('/'),
@@ -1601,6 +1868,7 @@ fun RepoExplorerScreen(
                                 successCount++
                             }
                         }
+                        appViewModel.updateExplorerOperationProgress(OperationProgressState())
                         toastController.showSuccess("$successCount file berhasil dihapus!")
                         appViewModel.refreshCurrentExplorerFolder()
                     }
